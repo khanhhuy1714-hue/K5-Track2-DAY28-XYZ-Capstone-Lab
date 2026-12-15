@@ -66,9 +66,14 @@ def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _get_db_url() -> str:
-    url = os.environ.get("DATABASE_URL") or os.environ.get("APP_DB_URL", "")
+    url = (
+        os.environ.get("DATABASE_URL")
+        or os.environ.get("APP_DSN")
+        or os.environ.get("APP_DB_URL")
+        or ""
+    )
     if not url:
-        raise RuntimeError("DATABASE_URL is not configured for mcp-data.")
+        raise RuntimeError("DATABASE_URL/APP_DSN is not configured for mcp-data.")
     return url
 
 

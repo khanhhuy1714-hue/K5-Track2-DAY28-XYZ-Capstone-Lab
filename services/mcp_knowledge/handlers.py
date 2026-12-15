@@ -5,7 +5,12 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
-from services.shared.auth import TokenClaims, get_allowed_doc_min_roles, require_tool_role
+from services.shared.auth import (
+    TokenClaims,
+    get_allowed_doc_min_roles,
+    read_secret_or_file,
+    require_tool_role,
+)
 from services.shared.validators import DOC_ID_RE, VALID_DOC_CATEGORIES, ValidationError
 
 EMBEDDING_DIM = 384
@@ -15,11 +20,11 @@ def _default_embed(text: str) -> list[float]:
     import httpx
 
     litellm_url = os.environ.get("LITELLM_URL", "http://litellm:4000").rstrip("/")
-    api_key = (
-        os.environ.get("MCP_KNOWLEDGE_LITELLM_KEY")
-        or os.environ.get("LITELLM_API_KEY")
-        or os.environ.get("LITELLM_MASTER_KEY")
-        or ""
+    api_key = read_secret_or_file(
+        "EMBED_KEY_FILE",
+        "MCP_KNOWLEDGE_LITELLM_KEY",
+        "LITELLM_API_KEY",
+        "LITELLM_MASTER_KEY",
     )
     model = os.environ.get("EMBED_MODEL_ALIAS", "embed")
     headers = {"Content-Type": "application/json"}
@@ -166,10 +171,11 @@ class McpKnowledgeHandlers:
             )
 
         payload = points[0].get("payload") or {}
-        return {
+        doc = {
             "doc_id": payload.get("doc_id") or payload.get("id") or clean_id,
             "title": payload.get("title", ""),
             "category": payload.get("category", ""),
             "min_role": payload.get("min_role", ""),
             "content": payload.get("content", ""),
         }
+        return {"document": doc, **doc}

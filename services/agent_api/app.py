@@ -40,11 +40,12 @@ def get_runtime() -> AgentRuntime:
 async def lifespan(_app: FastAPI):
     global _runtime
     _runtime = AgentRuntime()
+    await _runtime.initialize()
     try:
         yield
     finally:
         if _runtime is not None:
-            _runtime.close()
+            await _runtime.close()
             _runtime = None
 
 
@@ -154,16 +155,18 @@ async def chat_resume(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/threads/{thread_id}")
-def get_thread(
+async def get_thread(
     thread_id: str,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
     claims, _ = _authenticate(authorization)
     try:
-        return get_runtime().get_thread_state(claims=claims, thread_id=thread_id)
+        return await get_runtime().get_thread_state(claims=claims, thread_id=thread_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from services.shared.auth import issue_token
+from services.shared.auth import issue_token, read_secret_or_file
 from services.shared.validators import wrap_untrusted_document
 
 RESEARCH_SYSTEM_PROMPT = (
@@ -86,8 +86,15 @@ async def _default_mcp_search(question: str, jwt_token: str) -> list[dict[str, A
     use_litellm_mcp = os.environ.get("RESEARCH_USE_LITELLM_MCP", "").lower() in {"1", "true"}
     if use_litellm_mcp:
         mcp_url = os.environ.get("LITELLM_MCP_URL", "http://litellm:4000/mcp")
+        research_key = read_secret_or_file(
+            "RESEARCH_KEY_FILE",
+            "RESEARCH_LITELLM_KEY",
+            "LITELLM_API_KEY",
+            "LITELLM_MASTER_KEY",
+        )
         headers = {
-            "Authorization": f"Bearer {os.environ.get('RESEARCH_LITELLM_KEY', '')}",
+            "Authorization": f"Bearer {research_key}",
+            "x-mcp-knowledge-authorization": f"Bearer {jwt_token}",
             "x-mcp-mcp-knowledge-authorization": f"Bearer {jwt_token}",
         }
         tool_name = os.environ.get("LITELLM_SEARCH_TOOL_NAME", "search_documents")
@@ -118,20 +125,20 @@ async def _default_llm_complete(messages: list[dict[str, str]]) -> str:
     import httpx
 
     litellm_url = os.environ.get("LITELLM_URL", "http://litellm:4000").rstrip("/")
-    api_key = (
-        os.environ.get("RESEARCH_LITELLM_KEY")
-        or os.environ.get("LITELLM_API_KEY")
-        or os.environ.get("LITELLM_MASTER_KEY")
-        or ""
+    api_key = read_secret_or_file(
+        "RESEARCH_KEY_FILE",
+        "RESEARCH_LITELLM_KEY",
+        "LITELLM_API_KEY",
+        "LITELLM_MASTER_KEY",
     )
     model = os.environ.get("LLM_MODEL_ALIAS", "llm")
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
+    # Omit temperature so LiteLLM/Gemini models that reject temperature=0 work cleanly.
     payload = {
         "model": model,
-        "temperature": 0,
         "max_tokens": int(os.environ.get("RESEARCH_MAX_TOKENS", "1024")),
         "messages": messages,
     }

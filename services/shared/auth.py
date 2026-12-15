@@ -67,6 +67,24 @@ class TokenClaims:
     iss: str = JWT_ISSUER
 
 
+def read_secret_or_file(file_env: str, *fallback_envs: str) -> str:
+    """Read secret from a mounted key file (e.g. /run/agent/key) or fallback env vars."""
+    file_path = os.environ.get(file_env, "").strip()
+    if file_path and os.path.isfile(file_path):
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                val = handle.read().strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    for env_name in fallback_envs:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+    return ""
+
+
 def get_jwt_secret(secret: str | None = None) -> str:
     """Return the configured HS256 signing secret or raise AuthError."""
     resolved = secret if secret is not None else os.environ.get("JWT_SECRET", "")

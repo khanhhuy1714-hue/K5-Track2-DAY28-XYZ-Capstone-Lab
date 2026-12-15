@@ -1,7 +1,8 @@
-"""LangChain/LangGraph agent runtime with Postgres checkpointing, HITL, and two-layer RBAC."""
+"""LangChain/LangGraph agent runtime with async Postgres checkpointing, HITL, and two-layer RBAC."""
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -37,6 +38,8 @@ from services.shared.validators import (
 )
 
 logger = logging.getLogger(__name__)
+
+WRITE_TOOLS: frozenset[str] = frozenset({"create_credit_request"})
 
 AGENT_CHATS_TOTAL = Counter(
     "day28_agent_chats_total",
@@ -137,28 +140,33 @@ def validate_hitl_credit_args(
     return clean_acc, clean_vnd, clean_reason
 
 
-def _build_checkpointer() -> tuple[Any, Any | None]:
-    """Initialize PostgresSaver if AGENT_DB_URL is set, else MemorySaver."""
-    db_url = os.environ.get("AGENT_DB_URL", "").strip()
+def _build_async_checkpointer() -> tuple[Any, Any | None]:
+    """Initialize AsyncPostgresSaver if AGENT_DB_URL/AGENT_DSN is set, else MemorySaver."""
+    db_url = (
+        os.environ.get("AGENT_DB_URL")
+        or os.environ.get("AGENT_DSN")
+        or ""
+    ).strip()
     if not db_url:
-        logger.warning("AGENT_DB_URL not set; using in-memory MemorySaver.")
+        logger.warning("AGENT_DB_URL/AGENT_DSN not set; using in-memory MemorySaver.")
         return MemorySaver(), None
 
-    from langgraph.checkpoint.postgres import PostgresSaver  # type: ignore[import-not-found]
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # type: ignore[import-not-found]
     from psycopg.rows import dict_row
-    from psycopg_pool import ConnectionPool  # type: ignore[import-not-found]
+    from psycopg_pool import AsyncConnectionPool  # type: ignore[import-not-found]
 
-    pool = ConnectionPool(
+    pool = AsyncConnectionPool(
         conninfo=db_url,
-        max_size=10,
+        min_size=1,
+        max_size=12,
+        open=False,
         kwargs={
             "autocommit": True,
             "prepare_threshold": 0,
             "row_factory": dict_row,
         },
     )
-    saver = PostgresSaver(pool)
-    saver.setup()
+    saver = AsyncPostgresSaver(pool)
     return saver, pool
 
 
@@ -191,28 +199,43 @@ def _create_langgraph_agent(model: Any, tools: list[Any], system_prompt: str, ch
 
 
 class AgentRuntime:
-    """Orchestrates chat, HITL approval/resume, thread memory, and direct tool execution."""
+    """Orchestrates chat, HITL approval/resume, async Postgres memory, and read-only /tools/call."""
 
     def __init__(self, clients: ServiceClients | None = None) -> None:
         self.clients = clients or ServiceClients()
-        self.checkpointer, self._pool = _build_checkpointer()
+        self.checkpointer, self._pool = _build_async_checkpointer()
+        self._thread_locks: dict[str, asyncio.Lock] = {}
 
-    def close(self) -> None:
+    async def initialize(self) -> None:
+        """Open async Postgres pool and ensure checkpoint tables exist."""
+        if self._pool is not None:
+            await self._pool.open(wait=True)
+            await self.checkpointer.setup()
+
+    async def close(self) -> None:
+        """Close async Postgres pool cleanly."""
         if self._pool is not None:
             try:
-                self._pool.close()
+                await self._pool.close()
             except Exception:
                 pass
+
+    def _get_thread_lock(self, thread_key: str) -> asyncio.Lock:
+        lock = self._thread_locks.get(thread_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[thread_key] = lock
+        return lock
 
     def _build_model(self, traceparent: str | None = None) -> ChatOpenAI:
         headers: dict[str, str] = {}
         if traceparent:
             headers["traceparent"] = traceparent
+        # Omit temperature so LiteLLM/Gemini models that reject temperature=0 work cleanly.
         return ChatOpenAI(
             model=os.environ.get("LLM_MODEL_ALIAS", "llm"),
-            api_key=self.clients.litellm_key or "dummy-key",
+            api_key=self.clients.get_litellm_key() or "dummy-key",
             base_url=f"{self.clients.litellm_url}/v1",
-            temperature=0,
             max_tokens=int(os.environ.get("AGENT_MAX_TOKENS", "4096")),
             default_headers=headers or None,
         )
@@ -235,7 +258,7 @@ class AgentRuntime:
             if claims.role not in TOOL_ROLES[tname]:
                 return _denied_msg(tname)
             tracker.record_call(tname)
-            with trace.span(f"tool:{tname}", input_data=args) as sp:
+            with trace.span(tname, input_data=args, as_type="tool") as sp:
                 res = await clients.call_mcp(
                     tname,
                     args,
@@ -368,7 +391,7 @@ class AgentRuntime:
                 "reason": clean_reason,
                 "idempotency_key": idem_key,
             }
-            with trace.span("tool:create_credit_request", input_data=args) as sp:
+            with trace.span("create_credit_request", input_data=args, as_type="tool") as sp:
                 res = await clients.call_mcp(
                     "create_credit_request",
                     args,
@@ -385,7 +408,7 @@ class AgentRuntime:
             if claims.role not in TOOL_ROLES["run_python"]:
                 return _denied_msg("run_python")
             tracker.record_call("run_python")
-            with trace.span("tool:run_python", input_data={"code_len": len(code)}) as sp:
+            with trace.span("run_python", input_data={"code_len": len(code)}, as_type="tool") as sp:
                 res = await clients.run_sandbox(code)
                 sp["output"] = res
             return json.dumps(res, ensure_ascii=False)
@@ -396,7 +419,7 @@ class AgentRuntime:
             if claims.role not in TOOL_ROLES["ask_research_agent"]:
                 return _denied_msg("ask_research_agent")
             tracker.record_call("ask_research_agent")
-            with trace.span("tool:ask_research_agent", input_data={"question": question}) as sp:
+            with trace.span("ask_research_agent", input_data={"question": question}, as_type="tool") as sp:
                 res = await clients.ask_research_agent(question, traceparent=trace.traceparent)
                 sp["output"] = res
             wrapped = wrap_untrusted_document(res.get("answer", ""), doc_id="A2A-RESEARCH")
@@ -429,52 +452,54 @@ class AgentRuntime:
         message: str,
         thread_id: str,
     ) -> dict[str, Any]:
-        """Run a user chat turn on the persisted thread checkpoint."""
+        """Run a user chat turn on the persisted async thread checkpoint."""
         started = time.monotonic()
         thread_key = f"{claims.sub}:{thread_id}"
         trace = TraceSession(session_id=thread_key, user_id=claims.sub)
         tracker = TurnTracker()
 
-        try:
-            tools = self._build_tools(claims, raw_jwt, tracker, trace)
-            model = self._build_model(traceparent=trace.traceparent)
-            graph = _create_langgraph_agent(
-                model=model,
-                tools=tools,
-                system_prompt=build_system_prompt(claims.sub, claims.role),
-                checkpointer=self.checkpointer,
-            )
-            config = {"configurable": {"thread_id": thread_key}}
-            prev_state = graph.get_state(config)
-            prev_msgs = list((prev_state.values or {}).get("messages", [])) if prev_state else []
-            start_idx = len(prev_msgs)
+        async with self._get_thread_lock(thread_key):
+            with trace:
+                try:
+                    tools = self._build_tools(claims, raw_jwt, tracker, trace)
+                    model = self._build_model(traceparent=trace.traceparent)
+                    graph = _create_langgraph_agent(
+                        model=model,
+                        tools=tools,
+                        system_prompt=build_system_prompt(claims.sub, claims.role),
+                        checkpointer=self.checkpointer,
+                    )
+                    config = {"configurable": {"thread_id": thread_key}}
+                    prev_state = await graph.aget_state(config)
+                    prev_msgs = list((prev_state.values or {}).get("messages", [])) if prev_state else []
+                    start_idx = len(prev_msgs)
 
-            with trace.span("CHAT", input_data={"message": message}) as sp:
-                result = await graph.ainvoke(
-                    {"messages": [HumanMessage(content=message)]},
-                    config=config,
-                )
-                state = graph.get_state(config)
-                resp = await self._finalize_turn(
-                    graph=graph,
-                    config=config,
-                    result=result,
-                    state=state,
-                    start_idx=start_idx,
-                    thread_id=thread_id,
-                    tracker=tracker,
-                )
-                sp["output"] = resp
+                    with trace.span("chat", input_data={"message": message}) as sp:
+                        result = await graph.ainvoke(
+                            {"messages": [HumanMessage(content=message)]},
+                            config=config,
+                        )
+                        state = await graph.aget_state(config)
+                        resp = await self._finalize_turn(
+                            graph=graph,
+                            config=config,
+                            result=result,
+                            state=state,
+                            start_idx=start_idx,
+                            thread_id=thread_id,
+                            tracker=tracker,
+                        )
+                        sp["output"] = resp
 
-            AGENT_CHATS_TOTAL.labels(outcome=resp["status"]).inc()
-            trace.finish(resp)
-            return resp
-        except Exception as exc:
-            AGENT_CHATS_TOTAL.labels(outcome="error").inc()
-            trace.finish({"error": str(exc)})
-            raise
-        finally:
-            AGENT_CHAT_SECONDS.observe(time.monotonic() - started)
+                    AGENT_CHATS_TOTAL.labels(outcome=resp["status"]).inc()
+                    trace.finish(resp)
+                    return resp
+                except Exception as exc:
+                    AGENT_CHATS_TOTAL.labels(outcome="error").inc()
+                    trace.finish({"error": str(exc)})
+                    raise
+                finally:
+                    AGENT_CHAT_SECONDS.observe(time.monotonic() - started)
 
     async def resume_chat(
         self,
@@ -492,49 +517,53 @@ class AgentRuntime:
         trace = TraceSession(session_id=thread_key, user_id=claims.sub)
         tracker = TurnTracker()
 
-        try:
-            tools = self._build_tools(claims, raw_jwt, tracker, trace)
-            model = self._build_model(traceparent=trace.traceparent)
-            graph = _create_langgraph_agent(
-                model=model,
-                tools=tools,
-                system_prompt=build_system_prompt(claims.sub, claims.role),
-                checkpointer=self.checkpointer,
-            )
-            config = {"configurable": {"thread_id": thread_key}}
-            prev_state = graph.get_state(config)
-            prev_msgs = list((prev_state.values or {}).get("messages", [])) if prev_state else []
-            if not prev_msgs:
-                raise LookupError(f"Không tìm thấy thread '{thread_id}'.")
-            start_idx = len(prev_msgs)
+        async with self._get_thread_lock(thread_key):
+            with trace:
+                try:
+                    tools = self._build_tools(claims, raw_jwt, tracker, trace)
+                    model = self._build_model(traceparent=trace.traceparent)
+                    graph = _create_langgraph_agent(
+                        model=model,
+                        tools=tools,
+                        system_prompt=build_system_prompt(claims.sub, claims.role),
+                        checkpointer=self.checkpointer,
+                    )
+                    config = {"configurable": {"thread_id": thread_key}}
+                    prev_state = await graph.aget_state(config)
+                    prev_msgs = list((prev_state.values or {}).get("messages", [])) if prev_state else []
+                    if not prev_msgs:
+                        raise LookupError(f"Không tìm thấy thread '{thread_id}'.")
+                    if extract_interrupt_payload({}, state=prev_state) is None:
+                        raise ValueError(f"Thread '{thread_id}' không có yêu cầu chờ duyệt.")
+                    start_idx = len(prev_msgs)
 
-            with trace.span("CHAT_RESUME", input_data={"approve": approve}) as sp:
-                result = await graph.ainvoke(
-                    Command(resume={"approved": bool(approve), "by": claims.sub}),
-                    config=config,
-                )
-                state = graph.get_state(config)
-                resp = await self._finalize_turn(
-                    graph=graph,
-                    config=config,
-                    result=result,
-                    state=state,
-                    start_idx=start_idx,
-                    thread_id=thread_id,
-                    tracker=tracker,
-                )
-                sp["output"] = resp
+                    with trace.span("chat_resume", input_data={"approve": approve}) as sp:
+                        result = await graph.ainvoke(
+                            Command(resume={"approved": bool(approve), "by": claims.sub}),
+                            config=config,
+                        )
+                        state = await graph.aget_state(config)
+                        resp = await self._finalize_turn(
+                            graph=graph,
+                            config=config,
+                            result=result,
+                            state=state,
+                            start_idx=start_idx,
+                            thread_id=thread_id,
+                            tracker=tracker,
+                        )
+                        sp["output"] = resp
 
-            AGENT_CHATS_TOTAL.labels(outcome=resp["status"]).inc()
-            trace.finish(resp)
-            return resp
-        except Exception as exc:
-            if not isinstance(exc, (LookupError, ForbiddenError)):
-                AGENT_CHATS_TOTAL.labels(outcome="error").inc()
-            trace.finish({"error": str(exc)})
-            raise
-        finally:
-            AGENT_CHAT_SECONDS.observe(time.monotonic() - started)
+                    AGENT_CHATS_TOTAL.labels(outcome=resp["status"]).inc()
+                    trace.finish(resp)
+                    return resp
+                except Exception as exc:
+                    if not isinstance(exc, (LookupError, ForbiddenError, ValueError)):
+                        AGENT_CHATS_TOTAL.labels(outcome="error").inc()
+                    trace.finish({"error": str(exc)})
+                    raise
+                finally:
+                    AGENT_CHAT_SECONDS.observe(time.monotonic() - started)
 
     async def _finalize_turn(
         self,
@@ -597,11 +626,11 @@ class AgentRuntime:
             "denied_tools": tracker.denied_tools,
         }
 
-    def get_thread_state(self, claims: TokenClaims, thread_id: str) -> dict[str, Any]:
-        """Return checkpoint summary for `<sub:thread_id>`, raising LookupError if missing."""
+    async def get_thread_state(self, claims: TokenClaims, thread_id: str) -> dict[str, Any]:
+        """Return async checkpoint summary for `<sub:thread_id>`, raising LookupError if missing."""
         thread_key = f"{claims.sub}:{thread_id}"
         config = {"configurable": {"thread_id": thread_key}}
-        tup = self.checkpointer.get_tuple(config)
+        tup = await self.checkpointer.aget_tuple(config)
         if tup is None:
             raise LookupError(f"Thread '{thread_id}' không tồn tại.")
 
@@ -627,10 +656,21 @@ class AgentRuntime:
         tool_name: str,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        """Execute a tool directly for ground-truth acceptance verification."""
+        """Execute a read-only tool directly for ground-truth verification.
+
+        Write tools (create_credit_request) are strictly forbidden here and must go through
+        /chat + /chat/resume HITL approval.
+        """
         short = normalize_tool_name(tool_name)
         if short not in KNOWN_TOOLS:
             raise LookupError(f"Unknown tool: {tool_name}")
+
+        if short in WRITE_TOOLS:
+            AGENT_TOOL_DENIED.labels(tool=short, role=claims.role).inc()
+            raise ForbiddenError(
+                f"Công cụ ghi '{short}' không được phép gọi trực tiếp qua /tools/call; phải đi qua luồng duyệt /chat và /chat/resume."
+            )
+
         try:
             require_tool_role(claims.role, short)
         except ForbiddenError:
@@ -665,6 +705,14 @@ def _format_wrapped_docs(res: Any) -> str:
         return json.dumps(out, ensure_ascii=False)
     if isinstance(res, dict) and "content" in res:
         out = dict(res)
+        doc_obj = out.get("document") if isinstance(out.get("document"), dict) else None
+        if doc_obj is not None:
+            wrapped_doc = dict(doc_obj)
+            wrapped_doc["content"] = wrap_untrusted_document(
+                str(wrapped_doc.get("content", "")),
+                doc_id=str(wrapped_doc.get("doc_id", "")),
+            )
+            out["document"] = wrapped_doc
         out["content"] = wrap_untrusted_document(
             str(out.get("content", "")),
             doc_id=str(out.get("doc_id", "")),

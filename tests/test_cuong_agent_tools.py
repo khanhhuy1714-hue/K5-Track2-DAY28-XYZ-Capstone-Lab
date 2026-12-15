@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import json
 import os
+import re
 import sys
 import types
 from pathlib import Path
@@ -30,6 +32,7 @@ from services.shared.auth import (
     get_allowed_doc_min_roles,
     issue_token,
     normalize_tool_name,
+    read_secret_or_file,
     require_tool_role,
     scrub_secrets,
     verify_service_token,
@@ -483,3 +486,225 @@ def test_system_prompt_and_traceparent():
 
     ts = TraceSession(session_id="analyst:t1", user_id="analyst")
     assert extract_trace_id(ts.traceparent) == ts.trace_id
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #3 Review Fixes Verification
+# ---------------------------------------------------------------------------
+
+
+def test_read_secret_or_file_and_doc_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    key_file = tmp_path / "agent.key"
+    key_file.write_text("sk-virtual-from-file\n", encoding="utf-8")
+    monkeypatch.setenv("TEST_KEY_FILE", str(key_file))
+    monkeypatch.setenv("TEST_FALLBACK_KEY", "sk-fallback-env")
+    assert read_secret_or_file("TEST_KEY_FILE", "TEST_FALLBACK_KEY") == "sk-virtual-from-file"
+
+    monkeypatch.setenv("TEST_KEY_FILE", str(tmp_path / "missing.key"))
+    assert read_secret_or_file("TEST_KEY_FILE", "TEST_FALLBACK_KEY") == "sk-fallback-env"
+
+    # Verify get_document returns nested 'document' key for scripts/acceptance.py compatibility
+    def fake_qdrant(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "result": {
+                "points": [
+                    {
+                        "id": 1,
+                        "payload": {
+                            "doc_id": "DOC-CREDIT-02",
+                            "title": "Điều kiện",
+                            "category": "credit",
+                            "min_role": "viewer",
+                            "content": "Tối đa 25%",
+                        },
+                    }
+                ]
+            }
+        }
+
+    svc = McpKnowledgeHandlers(embed_fn=lambda _: [0.0] * EMBEDDING_DIM, qdrant_post=fake_qdrant)
+    doc_res = svc.get_document(TokenClaims(sub="analyst", role="analyst", iat=1, exp=9999999999), "DOC-CREDIT-02")
+    assert doc_res["doc_id"] == "DOC-CREDIT-02"
+    assert doc_res["document"]["doc_id"] == "DOC-CREDIT-02"
+    assert doc_res["document"]["content"] == "Tối đa 25%"
+
+
+def test_async_checkpointer_and_no_temperature_in_sources():
+    agent_src = (ROOT / "services" / "agent_api" / "agent_runtime.py").read_text(encoding="utf-8")
+    research_src = (ROOT / "services" / "research_agent" / "executor.py").read_text(encoding="utf-8")
+
+    # Review #1: AsyncPostgresSaver & async checkpoint APIs (no sync PostgresSaver)
+    assert "AsyncPostgresSaver(" in agent_src
+    assert "AsyncConnectionPool(" in agent_src
+    assert "await graph.aget_state(" in agent_src
+    assert "await self.checkpointer.aget_tuple(" in agent_src
+    assert re.search(r"(?<!Async)PostgresSaver\(", agent_src) is None
+    assert ".get_state(" not in agent_src
+    assert ".get_tuple(" not in agent_src
+
+    # Review #4: Never send temperature=0 for LiteLLM + Gemini compatibility
+    tree = ast.parse(agent_src)
+    assert not any(
+        isinstance(node, ast.keyword) and node.arg == "temperature"
+        for node in ast.walk(tree)
+    )
+    assert '"temperature"' not in research_src
+
+
+def test_tools_call_blocks_direct_writes_for_all_roles(monkeypatch: pytest.MonkeyPatch):
+    # Minimal stubs when LangChain/LangGraph/Prometheus are not installed on host Python
+    fake_modules: dict[str, Any] = {}
+    if "prometheus_client" not in sys.modules:
+        prom = types.ModuleType("prometheus_client")
+
+        class _Metric:
+            def __init__(self, *a, **kw):
+                pass
+
+            def labels(self, *a, **kw):
+                return self
+
+            def inc(self, *a, **kw):
+                return None
+
+            def observe(self, *a, **kw):
+                return None
+
+        prom.Counter = _Metric  # type: ignore[attr-defined]
+        prom.Histogram = _Metric  # type: ignore[attr-defined]
+        fake_modules["prometheus_client"] = prom
+
+    for mod_name in (
+        "httpx",
+        "langchain_core",
+        "langchain_core.messages",
+        "langchain_core.tools",
+        "langchain_openai",
+        "langgraph",
+        "langgraph.checkpoint",
+        "langgraph.checkpoint.memory",
+        "langgraph.types",
+    ):
+        if mod_name not in sys.modules:
+            fake_modules[mod_name] = types.ModuleType(mod_name)
+
+    if "langchain_core.messages" in fake_modules:
+        m = fake_modules["langchain_core.messages"]
+        m.AIMessage = type("AIMessage", (), {})  # type: ignore[attr-defined]
+        m.HumanMessage = type("HumanMessage", (), {})  # type: ignore[attr-defined]
+        m.ToolMessage = type("ToolMessage", (), {})  # type: ignore[attr-defined]
+    if "langchain_core.tools" in fake_modules:
+        fake_modules["langchain_core.tools"].tool = lambda fn: fn  # type: ignore[attr-defined]
+    if "langchain_openai" in fake_modules:
+        fake_modules["langchain_openai"].ChatOpenAI = type("ChatOpenAI", (), {})  # type: ignore[attr-defined]
+    if "langgraph.checkpoint.memory" in fake_modules:
+        fake_modules["langgraph.checkpoint.memory"].MemorySaver = type("MemorySaver", (), {})  # type: ignore[attr-defined]
+    if "langgraph.types" in fake_modules:
+        t = fake_modules["langgraph.types"]
+        t.Command = type("Command", (), {})  # type: ignore[attr-defined]
+        t.interrupt = lambda x: x  # type: ignore[attr-defined]
+
+    for k, v in fake_modules.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delenv("AGENT_DB_URL", raising=False)
+    monkeypatch.delenv("AGENT_DSN", raising=False)
+
+    from services.agent_api.agent_runtime import AgentRuntime
+
+    mcp_called: list[str] = []
+
+    class _FakeClients:
+        litellm_url = "http://litellm:4000"
+
+        def get_litellm_key(self) -> str:
+            return "k"
+
+        async def call_mcp(self, tool_name: str, args: dict, user_jwt: str, role: str, traceparent=None):
+            mcp_called.append(tool_name)
+            return {"ok": True}
+
+    runtime = AgentRuntime(clients=_FakeClients())  # type: ignore[arg-type]
+
+    for role in ("viewer", "analyst", "admin"):
+        claims = TokenClaims(sub=role, role=role, iat=1, exp=9999999999)
+        with pytest.raises(ForbiddenError):
+            asyncio.run(
+                runtime.call_tool_direct(
+                    claims=claims,
+                    raw_jwt="tok",
+                    tool_name="create_credit_request",
+                    args={"account_id": "C-1001", "requested_vnd": 1_000_000, "reason": "bypass"},
+                )
+            )
+    assert mcp_called == []
+
+    # Read-only tools still succeed for authorized roles
+    res = asyncio.run(
+        runtime.call_tool_direct(
+            claims=TokenClaims(sub="analyst", role="analyst", iat=1, exp=9999999999),
+            raw_jwt="tok",
+            tool_name="read_crm",
+            args={"limit": 1},
+        )
+    )
+    assert res["tool"] == "read_crm" and mcp_called == ["read_crm"]
+
+
+def test_langfuse_v3_trace_session():
+    events: list[tuple[str, Any]] = []
+
+    class _Obs:
+        def __init__(self, name: str):
+            self.name = name
+
+        def __enter__(self):
+            events.append(("enter", self.name))
+            return self
+
+        def __exit__(self, *a):
+            events.append(("exit", self.name))
+
+        def update_trace(self, **kw):
+            events.append(("update_trace", kw))
+
+        def update(self, **kw):
+            events.append(("update_obs", (self.name, kw)))
+
+    class _FakeV3Client:
+        def start_as_current_observation(self, **kw):
+            events.append(("start", kw))
+            return _Obs(kw["name"])
+
+        def flush(self):
+            events.append(("flush", None))
+
+    ts = TraceSession(session_id="analyst:t1", user_id="analyst", client=_FakeV3Client())
+    with ts:
+        with ts.span("read_crm", input_data={"authorization": "Bearer secret"}, as_type="tool") as sp:
+            sp["output"] = {"rows": []}
+        ts.finish({"status": "done"})
+
+    assert any(k == "update_trace" and v["session_id"] == "analyst:t1" for k, v in events)
+    assert any(k == "start" and v["name"] == "read_crm" and v["as_type"] == "tool" for k, v in events)
+    assert any(k == "flush" for k, v in events)
+
+
+def test_apps_compose_matches_pr1_conventions():
+    apps_compose = ROOT / "apps" / "compose.yaml"
+    assert apps_compose.exists()
+    assert not (ROOT / "compose.agents.yml").exists()
+    assert (ROOT / "services" / "Dockerfile.apps").exists()
+    assert (ROOT / "services" / "requirements.apps.txt").exists()
+
+    text = apps_compose.read_text(encoding="utf-8")
+    for svc in ("mcp-data:", "mcp-knowledge:", "mcp-actions:", "research-agent:", "sandbox-runner:", "agent-api:"):
+        assert svc in text
+    assert "image: vin-day28-apps:local" in text
+    assert "agents-net" not in text
+    assert "core-net" not in text
+    assert "networks: [core, agents, obs]" in text
+    assert "networks: [core, agents, sandbox, obs]" in text
+    assert "agent-key:/run/agent:ro" in text
+    assert "research-key:/run/research:ro" in text
+    assert "embed-key:/run/embed:ro" in text
+

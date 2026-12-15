@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from services.shared.auth import normalize_tool_name
+from services.shared.auth import normalize_tool_name, read_secret_or_file
 
 MCP_SERVER_BY_TOOL: dict[str, str] = {
     "describe_dataset": "mcp-data",
@@ -29,12 +29,6 @@ class ServiceClients:
     def __init__(self) -> None:
         self.litellm_url = os.environ.get("LITELLM_URL", "http://litellm:4000").rstrip("/")
         self.litellm_mcp_url = os.environ.get("LITELLM_MCP_URL", f"{self.litellm_url}/mcp")
-        self.litellm_key = (
-            os.environ.get("AGENT_LITELLM_KEY")
-            or os.environ.get("LITELLM_API_KEY")
-            or os.environ.get("LITELLM_MASTER_KEY")
-            or ""
-        )
         self.use_direct_mcp = os.environ.get("USE_DIRECT_MCP", "").lower() in {"1", "true"}
         self.mcp_urls = {
             "mcp-data": os.environ.get("MCP_DATA_URL", "http://mcp-data:8000/mcp"),
@@ -43,16 +37,31 @@ class ServiceClients:
         }
         self.sandbox_url = os.environ.get("SANDBOX_URL", "http://sandbox-runner:8000").rstrip("/")
         self.sandbox_token = os.environ.get("SANDBOX_TOKEN", "")
-        self.research_url = os.environ.get("RESEARCH_AGENT_URL", "http://research-agent:8000").rstrip("/")
+        self.research_url = (
+            os.environ.get("RESEARCH_AGENT_URL")
+            or os.environ.get("A2A_URL")
+            or "http://research-agent:8000"
+        ).rstrip("/")
         self.a2a_token = os.environ.get("A2A_TOKEN", "")
 
         # Cache of gateway MCP tool names per role (TTL ~5 min per pseudocode/03-auth-mcp.md)
         self._tool_cache: dict[str, tuple[float, dict[str, str]]] = {}
         self._cache_ttl = float(os.environ.get("MCP_TOOL_CACHE_TTL", "300"))
 
+    def get_litellm_key(self) -> str:
+        return read_secret_or_file(
+            "AGENT_KEY_FILE",
+            "AGENT_LITELLM_KEY",
+            "LITELLM_API_KEY",
+            "LITELLM_MASTER_KEY",
+        )
+
     def _gateway_headers(self, user_jwt: str, traceparent: str | None = None) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.litellm_key}",
+            "Authorization": f"Bearer {self.get_litellm_key()}",
+            "x-mcp-data-authorization": f"Bearer {user_jwt}",
+            "x-mcp-knowledge-authorization": f"Bearer {user_jwt}",
+            "x-mcp-actions-authorization": f"Bearer {user_jwt}",
             "x-mcp-mcp-data-authorization": f"Bearer {user_jwt}",
             "x-mcp-mcp-knowledge-authorization": f"Bearer {user_jwt}",
             "x-mcp-mcp-actions-authorization": f"Bearer {user_jwt}",

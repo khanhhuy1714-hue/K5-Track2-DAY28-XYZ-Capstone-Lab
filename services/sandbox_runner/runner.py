@@ -20,9 +20,12 @@ def _default_docker_client() -> Any:
 
 
 def _select_runtime(docker_info: dict[str, Any]) -> str:
+    requested = os.environ.get("SANDBOX_RUNTIME", "").strip().lower()
     force_runc = os.environ.get("SANDBOX_FORCE_RUNC", "").strip().lower() in {"1", "true", "yes"}
     runtimes = docker_info.get("Runtimes") or {}
-    if not force_runc and "runsc" in runtimes:
+    if force_runc or requested == "runc":
+        return "runc"
+    if (requested == "runsc" or not requested) and "runsc" in runtimes:
         return "runsc"
     return "runc"
 
