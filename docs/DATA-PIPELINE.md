@@ -1,6 +1,6 @@
 # Data Lakehouse, CDC & Document Indexing Specification
 
-Phụ trách: **Trần Hoàng Phát · 2A202603536** (`codex/phat-data-lakehouse`).
+Phụ trách: **Trần Hoàng Phát · 2A202603536** (`feat/phat-data-lakehouse`).
 
 ## 1. Định nghĩa doanh thu xác nhận (`confirmed_total_vnd`)
 
