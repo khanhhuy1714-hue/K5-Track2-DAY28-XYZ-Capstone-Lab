@@ -308,6 +308,45 @@ def test_lakehouse_pipeline_invariants(tmp_path: Path) -> None:
     assert r_idle["pending_publish"] is False
     assert r_idle["should_continue"] is False
 
+    # 4b. Regression test: Bronze receives a NEW update (Silver NOT rebuilt yet).
+    #     Re-running Gold & Publish directly MUST keep the old Silver's bronze_version in manifest
+    #     so the unprocessed Bronze update stays pending_publish=True & should_continue=True!
+    pub_before_unprocessed = client.get("/publication", headers=headers).json()
+    bronze_ver_before = pub_before_unprocessed["bronze_version"]
+    newer_credit = fixed_credit + 10_000_000
+    newer_acct = {**target, "credit_vnd": newer_credit}
+    broker.produce("vin.crm.accounts", {"id": newer_acct["id"]}, _make_debezium_event("u", newer_acct))
+
+    r_b_new = client.post("/steps/bronze", json={"airflow_run_id": "run-unprocessed"}, headers=headers)
+    assert r_b_new.status_code == 200
+    assert r_b_new.json()["changed"] is True
+    assert r_b_new.json()["bronze_version"] > bronze_ver_before
+
+    # Directly re-run gold & publish without rebuilding silver
+    assert client.post("/steps/gold", json={"airflow_run_id": "run-stale-gold"}, headers=headers).status_code == 200
+    assert client.post("/steps/publish", json={"airflow_run_id": "run-stale-pub"}, headers=headers).status_code == 200
+    # Manifest MUST still record bronze_ver_before (the Bronze version Silver was actually built from!)
+    pub_after_stale = client.get("/publication", headers=headers).json()
+    assert pub_after_stale["bronze_version"] == bronze_ver_before
+    assert client.get(f"/facts/{target['id']}", headers=headers).json()["credit_vnd"] == fixed_credit
+    # Next Bronze run MUST still see pending_publish=True and should_continue=True
+    r_still_pending = client.post("/steps/bronze", json={"airflow_run_id": "run-check-pending"}, headers=headers).json()
+    assert r_still_pending["changed"] is False
+    assert r_still_pending["pending_publish"] is True
+    assert r_still_pending["should_continue"] is True
+
+    # Now run full silver -> contract -> gold -> publish: new Bronze is truly published
+    assert client.post("/steps/silver", json={"airflow_run_id": "run-catchup"}, headers=headers).status_code == 200
+    assert client.post("/steps/contract", json={"airflow_run_id": "run-catchup"}, headers=headers).status_code == 200
+    assert client.post("/steps/gold", json={"airflow_run_id": "run-catchup"}, headers=headers).status_code == 200
+    assert client.post("/steps/publish", json={"airflow_run_id": "run-catchup"}, headers=headers).status_code == 200
+    assert client.get(f"/facts/{target['id']}", headers=headers).json()["credit_vnd"] == newer_credit
+    assert client.get("/publication", headers=headers).json()["bronze_version"] > bronze_ver_before
+    r_caught_up = client.post("/steps/bronze", json={"airflow_run_id": "run-caught-up"}, headers=headers).json()
+    assert r_caught_up["changed"] is False
+    assert r_caught_up["pending_publish"] is False
+    assert r_caught_up["should_continue"] is False
+
     # 5. DELETE account (op='d') + tombstone -> disappears from Silver, Gold, and serving
     del_acct = accounts[-1]
     broker.produce("vin.crm.accounts", {"id": del_acct["id"]}, _make_debezium_event("d", None))
@@ -350,7 +389,7 @@ def test_lakehouse_pipeline_invariants(tmp_path: Path) -> None:
     assert r_doc_idle["should_continue"] is False
 
     # 7. Lineage (including top-level airflow_run_id) & Prometheus metrics
-    lineage = client.get("/lineage/events?limit=50", headers=headers).json()
+    lineage = client.get("/lineage/events?limit=200", headers=headers).json()
     assert lineage["count"] > 0
     event_types = {e["eventType"] for e in lineage["events"]}
     assert {"START", "COMPLETE", "FAIL"}.issubset(event_types)
@@ -405,4 +444,87 @@ def test_data_compose_yaml_sync_with_pr1() -> None:
     assert services["register-cdc"]["environment"]["CONNECTOR_NAME"] == "day28-postgres"
     assert "127.0.0.1:28116:8000" in services["pipeline"]["ports"]
     assert "obs" in services["pipeline"]["networks"]
+
+
+def test_seed_postgres_preserves_live_mutations_on_rerun(tmp_path: Path) -> None:
+    import seed_postgres
+
+    data_dir = tmp_path / "seed_data"
+    generate_data.generate_all(data_dir, seed=28)
+
+    tables: dict[str, dict[str, dict[str, Any]]] = {
+        "crm.accounts": {},
+        "erp.orders": {},
+        "erp.credit_requests": {},
+    }
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._result: Any = None
+
+        def __enter__(self) -> "FakeCursor":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            if "SELECT COUNT(*) FROM crm.accounts" in sql:
+                self._result = (len(tables["crm.accounts"]),)
+            elif "TRUNCATE TABLE" in sql:
+                for t in tables.values():
+                    t.clear()
+
+        def fetchone(self) -> Any:
+            return self._result
+
+        def executemany(self, sql: str, rows: list[dict[str, Any]]) -> None:
+            if "INSERT INTO crm.accounts" in sql:
+                target_tbl = tables["crm.accounts"]
+            elif "INSERT INTO erp.orders" in sql:
+                target_tbl = tables["erp.orders"]
+            else:
+                target_tbl = tables["erp.credit_requests"]
+
+            overwrite = "DO UPDATE" in sql
+            for row in rows:
+                row_id = row["id"]
+                if overwrite or row_id not in target_tbl:
+                    target_tbl[row_id] = dict(row)
+
+    class FakeConn:
+        def __enter__(self) -> "FakeConn":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+        def commit(self) -> None:
+            return None
+
+    # 1. Initial bootstrap on empty DB loads all fixture rows
+    res1 = seed_postgres.seed_database(data_dir, force=False, truncate=False, conn_factory=FakeConn)
+    assert res1["skipped"] is False
+    assert len(tables["crm.accounts"]) >= 200
+    orig_credit = tables["crm.accounts"]["C-1001"]["credit_vnd"]
+
+    # 2. Mutate an account live (simulating CRM change before re-running `make up`)
+    mutated_credit = orig_credit + 7_000_000
+    tables["crm.accounts"]["C-1001"]["credit_vnd"] = mutated_credit
+    tables["crm.accounts"]["C-1001"]["status"] = "paused"
+
+    # 3. Re-running default bootstrap (`make up` -> `seed.py --apply`) MUST preserve live mutation
+    res2 = seed_postgres.seed_database(data_dir, force=False, truncate=False, conn_factory=FakeConn)
+    assert res2["skipped"] is True
+    assert tables["crm.accounts"]["C-1001"]["credit_vnd"] == mutated_credit
+    assert tables["crm.accounts"]["C-1001"]["status"] == "paused"
+
+    # 4. Explicit `--force` reload restores fixture when intentionally requested
+    res3 = seed_postgres.seed_database(data_dir, force=True, truncate=False, conn_factory=FakeConn)
+    assert res3["skipped"] is False
+    assert tables["crm.accounts"]["C-1001"]["credit_vnd"] == orig_credit
+
 

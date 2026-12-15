@@ -361,7 +361,9 @@ class PipelineEngine:
             if not self.storage.table_exists("bronze/cdc"):
                 raise RuntimeError("bronze/cdc table does not exist yet")
 
-            bronze_tbl = self.storage.read_delta("bronze/cdc")
+            bronze_dt = self.storage.open_delta("bronze/cdc")
+            bronze_version = int(bronze_dt.version())
+            bronze_tbl = bronze_dt.to_pyarrow_table()
             con = duckdb.connect()
             counts: dict[str, int] = {}
             versions: dict[str, int] = {}
@@ -441,6 +443,16 @@ class PipelineEngine:
             finally:
                 con.close()
 
+            self.storage.put_json(
+                "silver/build_receipt.json",
+                {
+                    "bronze_version": bronze_version,
+                    "silver_versions": versions,
+                    "run_id": run_id,
+                    "built_at": _utc_now_iso(),
+                },
+            )
+
             self.lineage.emit(
                 step="silver",
                 event_type="COMPLETE",
@@ -448,7 +460,12 @@ class PipelineEngine:
                 inputs=["bronze/cdc"],
                 outputs=outputs,
             )
-            return {"changed": True, "counts": counts, "versions": versions}
+            return {
+                "changed": True,
+                "bronze_version": bronze_version,
+                "counts": counts,
+                "versions": versions,
+            }
         except Exception as exc:
             self.lineage.emit(step="silver", event_type="FAIL", run_id=run_id, extra_facets={"error": str(exc)})
             raise
@@ -571,10 +588,15 @@ class PipelineEngine:
             versions[name] = int(self.storage.open_delta(rel).version())
         return versions
 
-    def _require_approved_silver(self, step_name: str, run_id: str) -> dict[str, int]:
+    def _require_approved_silver(self, step_name: str, run_id: str) -> tuple[dict[str, int], int]:
         current_versions = self._current_silver_versions()
         approval = self.storage.get_json("contracts/silver_approved.json")
-        if not approval or not approval.get("approved") or approval.get("silver_versions") != current_versions:
+        if (
+            not approval
+            or not approval.get("approved")
+            or approval.get("silver_versions") != current_versions
+            or approval.get("bronze_version") is None
+        ):
             PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="silver", check=f"{step_name}_contract_gate").inc()
             detail = [
                 {
@@ -597,10 +619,20 @@ class PipelineEngine:
                 report_path="",
                 quarantine_path="",
             )
-        return current_versions
+        return current_versions, int(approval["bronze_version"])
 
     def step_contract(self, run_id: str) -> dict[str, Any]:
         silver_versions = self._current_silver_versions()
+        silver_receipt = self.storage.get_json("silver/build_receipt.json")
+        if (
+            not silver_receipt
+            or silver_receipt.get("silver_versions") != silver_versions
+            or silver_receipt.get("bronze_version") is None
+        ):
+            raise RuntimeError(
+                f"Missing or stale silver/build_receipt.json for Silver versions {silver_versions}; run step 'silver' first"
+            )
+        bronze_version = int(silver_receipt["bronze_version"])
         result = self._run_contract(
             step_name="contract",
             run_id=run_id,
@@ -616,12 +648,14 @@ class PipelineEngine:
             {
                 "approved": True,
                 "silver_versions": silver_versions,
+                "bronze_version": bronze_version,
                 "run_id": run_id,
                 "approved_at": _utc_now_iso(),
                 "report_path": result["report_path"],
             },
         )
         result["silver_versions"] = silver_versions
+        result["bronze_version"] = bronze_version
         return result
 
     # ------------------------------------------------------------------
@@ -631,8 +665,7 @@ class PipelineEngine:
         inputs = ["silver/accounts", "silver/orders", "silver/credit_requests"]
         self.lineage.emit(step="gold", event_type="START", run_id=run_id, inputs=inputs)
         try:
-            approved_silver = self._require_approved_silver("gold", run_id)
-            bronze_ver = int(self.storage.open_delta("bronze/cdc").version()) if self.storage.table_exists("bronze/cdc") else None
+            approved_silver, bronze_ver = self._require_approved_silver("gold", run_id)
 
             con = duckdb.connect()
             try:
@@ -824,7 +857,7 @@ class PipelineEngine:
         inputs = ["gold/account_facts", "gold/region_summary"]
         self.lineage.emit(step="publish", event_type="START", run_id=run_id, inputs=inputs)
         try:
-            approved_silver = self._require_approved_silver("publish", run_id)
+            approved_silver, approved_bronze_ver = self._require_approved_silver("publish", run_id)
             facts_dt = self.storage.open_delta("gold/account_facts")
             region_dt = self.storage.open_delta("gold/region_summary")
             gold_version = int(facts_dt.version())
@@ -835,6 +868,7 @@ class PipelineEngine:
                 not receipt
                 or receipt.get("gold_version") != gold_version
                 or receipt.get("silver_versions") != approved_silver
+                or receipt.get("bronze_version") != approved_bronze_ver
             ):
                 PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="gold", check="publish_contract_gate").inc()
                 raise ContractViolationError(
@@ -867,9 +901,7 @@ class PipelineEngine:
 
             self._pg_publisher(rows, gold_version, published_at)
 
-            bronze_ver = receipt.get("bronze_version")
-            if bronze_ver is None and self.storage.table_exists("bronze/cdc"):
-                bronze_ver = int(self.storage.open_delta("bronze/cdc").version())
+            bronze_ver = int(approved_bronze_ver)
 
             manifest = {
                 "gold_version": gold_version,
@@ -1016,7 +1048,9 @@ class PipelineEngine:
     def step_docs_silver(self, run_id: str) -> dict[str, Any]:
         self.lineage.emit(step="docs_silver", event_type="START", run_id=run_id, inputs=["bronze/documents"])
         try:
-            bronze_tbl = self.storage.read_delta("bronze/documents")
+            bronze_dt = self.storage.open_delta("bronze/documents")
+            docs_bronze_ver = int(bronze_dt.version())
+            bronze_tbl = bronze_dt.to_pyarrow_table()
             con = duckdb.connect()
             try:
                 con.register("b_docs", bronze_tbl)
@@ -1052,6 +1086,15 @@ class PipelineEngine:
 
             arrow_tbl = pa.Table.from_pylist(parsed, schema=SILVER_DOCS_SCHEMA)
             ver = self.storage.write_delta("silver/documents", arrow_tbl, mode="overwrite")
+            self.storage.put_json(
+                "silver/docs_build_receipt.json",
+                {
+                    "docs_bronze_version": docs_bronze_ver,
+                    "silver_documents_version": int(ver),
+                    "run_id": run_id,
+                    "built_at": _utc_now_iso(),
+                },
+            )
             self.lineage.emit(
                 step="docs_silver",
                 event_type="COMPLETE",
@@ -1059,13 +1102,28 @@ class PipelineEngine:
                 inputs=["bronze/documents"],
                 outputs=[{"name": "silver/documents", "rowCount": len(parsed), "version": ver}],
             )
-            return {"changed": True, "rows": len(parsed), "version": ver}
+            return {
+                "changed": True,
+                "docs_bronze_version": docs_bronze_ver,
+                "rows": len(parsed),
+                "version": ver,
+            }
         except Exception as exc:
             self.lineage.emit(step="docs_silver", event_type="FAIL", run_id=run_id, extra_facets={"error": str(exc)})
             raise
 
     def step_docs_contract(self, run_id: str) -> dict[str, Any]:
         docs_ver = int(self.storage.open_delta("silver/documents").version())
+        docs_receipt = self.storage.get_json("silver/docs_build_receipt.json")
+        if (
+            not docs_receipt
+            or docs_receipt.get("silver_documents_version") != docs_ver
+            or docs_receipt.get("docs_bronze_version") is None
+        ):
+            raise RuntimeError(
+                f"Missing or stale silver/docs_build_receipt.json for silver/documents version {docs_ver}; run 'docs_silver' first"
+            )
+        docs_bronze_ver = int(docs_receipt["docs_bronze_version"])
         result = self._run_contract(
             step_name="docs_contract",
             run_id=run_id,
@@ -1077,12 +1135,14 @@ class PipelineEngine:
             {
                 "approved": True,
                 "silver_documents_version": docs_ver,
+                "docs_bronze_version": docs_bronze_ver,
                 "run_id": run_id,
                 "approved_at": _utc_now_iso(),
                 "report_path": result["report_path"],
             },
         )
         result["silver_documents_version"] = docs_ver
+        result["docs_bronze_version"] = docs_bronze_ver
         return result
 
     def _default_embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -1209,7 +1269,12 @@ class PipelineEngine:
         try:
             docs_ver = int(self.storage.open_delta("silver/documents").version())
             approval = self.storage.get_json("contracts/docs_approved.json")
-            if not approval or not approval.get("approved") or approval.get("silver_documents_version") != docs_ver:
+            if (
+                not approval
+                or not approval.get("approved")
+                or approval.get("silver_documents_version") != docs_ver
+                or approval.get("docs_bronze_version") is None
+            ):
                 PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="documents", check="docs_embed_contract_gate").inc()
                 raise ContractViolationError(
                     message=f"Blocked 'docs_embed': silver/documents version {docs_ver} has not passed docs_contract",
@@ -1229,6 +1294,7 @@ class PipelineEngine:
                     quarantine_path="",
                 )
 
+            docs_bronze_ver = int(approval["docs_bronze_version"])
             docs_tbl = self.storage.read_delta("silver/documents", version=docs_ver)
             docs = docs_tbl.to_pylist()
             texts = [f"{d['title']}\n\n{d['content']}" for d in docs]
@@ -1240,11 +1306,6 @@ class PipelineEngine:
                     raise ValueError(f"Embedding dimension mismatch: expected {self.settings.embed_dim}, got {len(vec)}")
 
             stats = self._qdrant_syncer(docs, vectors)
-            docs_bronze_ver = (
-                int(self.storage.open_delta("bronze/documents").version())
-                if self.storage.table_exists("bronze/documents")
-                else None
-            )
             self.storage.put_json(
                 "manifests/docs_latest.json",
                 {
