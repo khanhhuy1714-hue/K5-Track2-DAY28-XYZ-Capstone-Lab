@@ -1,0 +1,31 @@
+{
+  "observed_at_utc": "2026-12-15T09:47:48.077973+00:00",
+  "target_health": {
+    "agent-api": "up",
+    "litellm": "up",
+    "mcp-actions": "up",
+    "mcp-data": "up",
+    "mcp-knowledge": "up",
+    "pipeline": "up",
+    "prometheus": "up",
+    "qdrant": "up",
+    "research-agent": "up",
+    "sandbox-runner": "up"
+  },
+  "rules": [
+    "AgentAvailabilityLow",
+    "AgentSlow",
+    "PipelineStalled",
+    "PipelineErrors",
+    "ScrapeDown",
+    "day28:agent:volume_1h",
+    "day28:agent:availability_1h",
+    "day28:agent:p95_5m"
+  ],
+  "alert": {
+    "name": "ScrapeDown",
+    "job": "pipeline",
+    "fired": true,
+    "cleared": true
+  }
+}

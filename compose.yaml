@@ -1,0 +1,293 @@
+name: vin-day28
+
+x-langfuse-env: &langfuse-env
+  HOSTNAME: 0.0.0.0
+  DATABASE_URL: postgresql://langfuse:${LANGFUSE_DB_PASSWORD}@postgres:5432/langfuse
+  NEXTAUTH_URL: http://127.0.0.1:28109
+  NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+  SALT: ${LANGFUSE_SALT}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: langfuse
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_CONNECTION_STRING: redis://:${REDIS_PASSWORD}@redis:6379
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: day28
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    command: [postgres, -c, wal_level=logical]
+    environment:
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD}
+      CDC_PASSWORD: ${CDC_PASSWORD}
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD}
+      LANGFUSE_DB_PASSWORD: ${LANGFUSE_DB_PASSWORD}
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./platform/postgres:/docker-entrypoint-initdb.d:ro
+    networks: [core]
+    mem_limit: 1g
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h localhost -U postgres -d capstone"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  minio:
+    build: ./platform/minio
+    image: vin-day28-minio:local
+    command: [server, /data, --console-address, ":9001"]
+    environment:
+      MINIO_ROOT_USER: day28
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes: [minio:/data]
+    ports: ["127.0.0.1:28103:9000", "127.0.0.1:28104:9001"]
+    networks: [core, obs]
+    mem_limit: 640m
+    healthcheck:
+      test: [CMD-SHELL, 'mc alias set local http://localhost:9000 day28 "$$MINIO_ROOT_PASSWORD" >/dev/null && mc ready local']
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  init-buckets:
+    image: vin-day28-minio:local
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - 'mc alias set local http://minio:9000 day28 "$$MINIO_ROOT_PASSWORD" >/dev/null;
+         mc mb --ignore-existing local/lake local/artifacts local/langfuse'
+    environment:
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    depends_on:
+      minio: {condition: service_healthy}
+    networks: [core]
+    mem_limit: 128m
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY}
+    volumes: [qdrant:/qdrant/storage]
+    networks: [core, obs]
+    ports: ["127.0.0.1:28107:6333"]
+    mem_limit: 768m
+    healthcheck:
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/6333']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  vllm-embedding:
+    image: ${EMBEDDING_IMAGE:-vllm/vllm-openai-cpu:v0.35.0}
+    command: [--model, /model, --runner, pooling, --served-model-name, embed, --max-model-len, "128", --dtype, float32, --enforce-eager]
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_CPU_KVCACHE_SPACE: "1"
+      VLLM_CPU_OMP_THREADS_BIND: auto
+    volumes:
+      - ./models/embedding:/model:ro
+    networks: [models]
+    shm_size: 1g
+    mem_limit: 5g
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+      start_period: 60s
+      interval: 10s
+      timeout: 5s
+      retries: 35
+
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.111.0
+    command: [--config, /app/day28.yaml, --port, "4000"]
+    env_file:
+      - path: .llm.env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD}@postgres:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_HOST: http://langfuse-web:3000
+    volumes:
+      - ./platform/litellm/config.yaml:/app/day28.yaml:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      vllm-embedding: {condition: service_healthy}
+    networks: [core, agents, models, obs]
+    ports: ["127.0.0.1:28108:4000"]
+    mem_limit: 1536m
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=4)"]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 35
+
+  init-llm-keys:
+    image: ghcr.io/berriai/litellm:v1.111.0
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: [python, /init_keys.py]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      AGENT_BUDGET_USD: ${AGENT_BUDGET_USD:-1.0}
+      RESEARCH_BUDGET_USD: ${RESEARCH_BUDGET_USD:-0.50}
+    volumes:
+      - ./platform/litellm/init_keys.py:/init_keys.py:ro
+      - agent-key:/keys/agent
+      - research-key:/keys/research
+      - embed-key:/keys/embed
+    depends_on:
+      litellm: {condition: service_healthy}
+    networks: [core]
+    mem_limit: 256m
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8.33.6-alpine
+    environment:
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes: [clickhouse:/var/lib/clickhouse]
+    networks: [obs]
+    mem_limit: 1536m
+    healthcheck:
+      test: [CMD-SHELL, 'clickhouse-client --user langfuse --password "$$CLICKHOUSE_PASSWORD" -q "SELECT 1" >/dev/null']
+      interval: 8s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.2.11-alpine
+    command: [sh, -ec, 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes: [redis:/data]
+    networks: [obs]
+    mem_limit: 256m
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  langfuse-web:
+    image: langfuse/langfuse:3.227.1
+    environment:
+      <<: *langfuse-env
+      LANGFUSE_INIT_ORG_ID: day28
+      LANGFUSE_INIT_ORG_NAME: Day 28
+      LANGFUSE_INIT_PROJECT_ID: capstone
+      LANGFUSE_INIT_PROJECT_NAME: Day 28 Capstone
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: lab@example.test
+      LANGFUSE_INIT_USER_NAME: Lab
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_USER_PASSWORD}
+    depends_on:
+      postgres: {condition: service_healthy}
+      clickhouse: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      init-buckets: {condition: service_completed_successfully}
+    networks: [core, obs]
+    ports: ["127.0.0.1:28109:3000"]
+    mem_limit: 2g
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/api/public/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      start_period: 40s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3.227.1
+    environment: *langfuse-env
+    depends_on:
+      langfuse-web: {condition: service_healthy}
+    networks: [core, obs]
+    mem_limit: 1024m
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3030/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      start_period: 30s
+      interval: 15s
+      timeout: 5s
+      retries: 15
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    environment:
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - 'umask 077; printf %s "$$QDRANT_API_KEY" >/tmp/qdrant-key; printf %s "$$LITELLM_MASTER_KEY" >/tmp/litellm-key; exec /bin/prometheus "$$@"'
+      - prometheus
+    volumes:
+      - ./platform/observability/prometheus:/etc/prometheus:ro
+      - prometheus:/prometheus
+    networks: [obs]
+    ports: ["127.0.0.1:28106:9090"]
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://localhost:9090/-/ready]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./platform/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./platform/observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    depends_on:
+      prometheus: {condition: service_healthy}
+    networks: [obs]
+    ports: ["127.0.0.1:28105:3000"]
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://localhost:3000/api/health]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+networks:
+  core: {}
+  agents: {}
+  obs: {}
+  models: {internal: true}
+  sandbox: {internal: true}
+volumes:
+  postgres:
+  minio:
+  qdrant:
+  clickhouse:
+  redis:
+  prometheus:
+  grafana:
+  agent-key:
+  research-key:
+  embed-key:

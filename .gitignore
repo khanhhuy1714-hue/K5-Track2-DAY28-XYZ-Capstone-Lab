@@ -1,10 +1,12 @@
 .env
+.env.new
 .openrouter.env
 .llm.env
 *.env
 *.pem
 *.key
 volumes/
+models/
 .work/
 __pycache__/
 *.pyc

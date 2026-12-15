@@ -2,12 +2,8 @@
 
 | Họ tên | MSSV | GitHub | Vai chính | Vai phụ |
 |---|---|---|---|---|
-| _(điền)_ | | | | |
+| Phạm Hồng Khánh Huy | 2A202603588 | `khanhhuy1714-hue` | Platform, LiteLLM và Observability | Tích hợp, kiểm thử, báo cáo, review PR Cường |
+| Trần Hoàng Phát | 2A202603536 | `phattoohigh` | CDC, lakehouse, Airflow và tài liệu Qdrant | Bằng chứng CP2–CP3, review PR Huy |
+| Nguyễn Tiến Cường | 2A202603425 | `cuong-sadboi` | Agent API, JWT/RBAC, MCP, A2A và sandbox | Bằng chứng CP4–CP5, review PR Phát |
 
-Vai gợi ý (nhóm 3 người gộp bớt, nhóm 6 người tách riêng):
-- **Platform**: compose, mạng, volume, healthcheck, `make up`, secret/env.
-- **Data**: Postgres, dữ liệu mẫu, Debezium, Kafka, Airflow, Delta, contract, lineage, Qdrant.
-- **Gateway/Tools**: LiteLLM, JWT/RBAC, 3 MCP server, A2A research agent.
-- **Agent**: Agent API, bộ nhớ, duyệt người, idempotency, prompt, sandbox-runner.
-- **Observability**: Prometheus, SLO, Grafana, Langfuse, bộ test chấp nhận.
-- **Tích hợp/Báo cáo** (nhóm lớn): `make up`/`make test`, báo cáo, demo.
+PR của Huy chứa cấu hình nền tảng và công cụ kiểm thử. Hai PR dữ liệu và agent lần lượt thêm `data/` và `apps/`. Khi cả ba phần đã có trên `main`, nhóm kiểm thử chung trên một máy và nộp link repo công khai.

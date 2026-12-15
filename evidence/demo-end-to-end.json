@@ -1,0 +1,19 @@
+{
+  "observed_at_utc": "2026-12-15T09:49:43.359198+00:00",
+  "fixture_account": "C-1001",
+  "source_credit_before_vnd": 299000000,
+  "source_credit_after_vnd": 298000000,
+  "gold_before": 8,
+  "gold_after": 9,
+  "airflow_publish_seconds": 25.62,
+  "confirmed_total_vnd": 7015000000,
+  "read_tools": [
+    "read_crm",
+    "query_gold",
+    "get_lineage"
+  ],
+  "approval": "approved",
+  "request_id": "R-17972690497006638171",
+  "erp_status": "submitted",
+  "langfuse_trace_id": "61f136144c0b131eb8fa5bb8c7ee8076"
+}

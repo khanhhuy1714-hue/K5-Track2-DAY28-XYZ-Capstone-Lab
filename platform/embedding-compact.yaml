@@ -1,0 +1,19 @@
+# Optional CPU embedding runtime when the default vLLM container exhausts available RAM.
+services:
+  vllm-embedding:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10
+    command: [--model-id, /model, --port, "8000", --served-model-name, embed, --pooling, mean, --tokenization-workers, "2", --max-batch-tokens, "512", --max-batch-requests, "4", --max-client-batch-size, "32"]
+    environment:
+      HF_HUB_OFFLINE: "1"
+      RAYON_NUM_THREADS: "4"
+      OMP_NUM_THREADS: "4"
+    mem_limit: 1536m
+    healthcheck:
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/8000']
+      start_period: 25s
+      interval: 10s
+      timeout: 5s
+      retries: 20
+  pipeline:
+    environment:
+      EMBEDDING_BACKEND: tei-onnx-avx2

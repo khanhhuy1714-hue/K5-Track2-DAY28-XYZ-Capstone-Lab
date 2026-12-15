@@ -1,0 +1,11 @@
+{
+  "observed_at_utc": "2026-12-15T09:52:03.444679+00:00",
+  "compose_project": "vin-day28-cold-7c79f7",
+  "volumes_existed_before": false,
+  "started_by": "python scripts/lab.py up",
+  "duration_seconds": 107.5,
+  "healthy_services": 22,
+  "gold_version": 0,
+  "gold_accounts": 200,
+  "silver_documents": 44
+}

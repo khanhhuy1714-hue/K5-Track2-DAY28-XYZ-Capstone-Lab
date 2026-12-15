@@ -1,14 +1,46 @@
-# Capstone Day 28 · Trợ lý dữ liệu nội bộ (repo học viên)
+# Capstone Day 28 · Trợ lý dữ liệu nội bộ
 
-Nhóm 3–6 người dựng lại **toàn bộ** một nền tảng "trợ lý dữ liệu nội bộ" chạy bằng Docker Compose trên laptop, rồi nộp **link repo công khai** lên LMS.
+Trợ lý nội bộ chạy trên Docker Compose và trả lời bằng tiếng Việt từ CRM, ERP, Gold và tài liệu chính sách. Thao tác tạo yêu cầu nâng hạn mức đi qua bước duyệt của analyst hoặc admin.
 
-> Repo này **không chứa code chạy được**. Chỉ có đặc tả, pseudo code, hướng dẫn, bộ test chấp nhận (mô tả) và rubric. Compose, Dockerfile, SQL, Python, YAML cấu hình: nhóm tự viết.
+## Chạy trên máy mới
+
+Chuẩn bị Docker Compose v2, Python 3.11+ và Make. Cấp Docker ít nhất 12 GiB RAM và 6 CPU theo đề. Các lệnh sau áp dụng sau khi ba nhánh đã hợp nhất.
+
+```bash
+git clone https://github.com/khanhhuy1714-hue/K5-Track2-DAY28-XYZ-Capstone-Lab.git
+cd K5-Track2-DAY28-XYZ-Capstone-Lab
+make init-env
+# Điền LLM_MODEL và LLM_API_KEY vào .llm.env (ví dụ gemini/gemini-3.5-flash-lite).
+make up
+make test
+make verify
+```
+
+PowerShell chưa có Make có thể dùng `python scripts/lab.py init-env`, `python scripts/lab.py up`, `python scripts/acceptance.py` và `python scripts/lab.py verify`. `make up` tải embedding nếu thiếu, build MinIO từ tag nguồn và chờ các dịch vụ sẵn sàng. `make models`, `make status` và `make stop` có thể chạy riêng. `make stop` giữ volumes và checkpoint.
+
+Khi Docker cấp dưới 12 GiB, có thể dựng từng cụm bằng `docker compose -f compose.yaml -f data/compose.yaml -f apps/compose.yaml` với `up -d pipeline`, rồi `up -d agent-api langfuse-worker prometheus grafana`. Build trước bằng `docker compose -f compose.yaml -f data/compose.yaml -f apps/compose.yaml build minio pipeline agent-api` và chạy `make models`. `python scripts/lab.py verify --checkpoint 1` kiểm riêng cụm lõi. Dùng `--checkpoint 2-3`, `4-5`, `6` hoặc `7` khi có các dịch vụ tương ứng; chạy toàn bộ trên một máy trước khi chốt CP7.
+
+Trên CPU x86-64 có AVX2, có thể đặt `DAY28_COMPACT_EMBEDDING=1` trước `make up` hoặc `$env:DAY28_COMPACT_EMBEDDING='1'` trong PowerShell. Cấu hình này dùng Text Embeddings Inference với bản ONNX lượng tử hóa của cùng model và giữ alias `embed` 384 chiều. Pipeline lập chỉ mục lại khi đổi backend. [Text Embeddings Inference CPU](https://huggingface.co/docs/text-embeddings-inference/en/supported_models)
+
+| Cổng (`127.0.0.1`) | Dịch vụ |
+|---|---|
+| 28101, 28102 | Agent API, Airflow |
+| 28103, 28104 | MinIO S3, MinIO Console |
+| 28105, 28106 | Grafana, Prometheus |
+| 28107, 28108, 28109 | Qdrant, LiteLLM, Langfuse |
+| 28111 | Research agent A2A |
+| 28112, 28113, 28114 | MCP data, knowledge và actions |
+| 28115, 28116 | Debezium Connect, pipeline API |
+
+Đăng nhập Grafana với `admin`, Airflow với `lab`, Langfuse với `lab@example.test`, MinIO với `day28`. Mật khẩu từng giao diện được sinh trong `.env`. Cấu hình nhà cung cấp mô hình nằm riêng trong `.llm.env`.
+
+Huy phụ trách hạ tầng, LiteLLM, quan sát và tích hợp. Phát phụ trách CDC, dữ liệu, Airflow, lakehouse và lập chỉ mục chính sách. Cường phụ trách Agent API, MCP, A2A, duyệt người và sandbox. Xem [TEAM.md](TEAM.md) và [báo cáo](submission/REPORT.md).
 
 ## Bài toán
 
 Một nhà phân phối thiết bị văn phòng cần trợ lý trả lời bằng tiếng Việt về khách hàng, đơn hàng, hạn mức tín dụng và chính sách nội bộ; được phép đề xuất **nâng hạn mức** nhưng chỉ ghi vào ERP sau khi người có quyền duyệt. Mọi câu trả lời phải đi qua dữ liệu thật của hệ thống (CRM/ERP -> CDC -> lakehouse Gold), có phân quyền, có vết (trace) và đo được (metrics).
 
-## Hệ thống cần dựng (22 container, ~9 GiB RAM đo thực tế)
+## Kiến trúc hệ thống
 
 ```
 Postgres(CRM,ERP) --Debezium--> Kafka --> Bronze -> Silver -> [contract] -> Gold -> publish   (Delta trên MinIO, Airflow điều phối)
@@ -31,6 +63,6 @@ Prometheus + Grafana (SLO) ; Langfuse (+ClickHouse, Redis) trace
 6. [tests/ACCEPTANCE.md](tests/ACCEPTANCE.md) : 10 case chấp nhận + cách giảng viên chấm
 7. [RUBRIC.md](RUBRIC.md), [SUBMISSION.md](SUBMISSION.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md)
 
-## Quy trình làm việc
+## Kiểm thử và demo
 
-Một người tạo repo công khai của nhóm từ repo này (Use this template / fork), mời các bạn còn lại. Mỗi vai một nhánh, hợp nhất bằng Pull Request có review chéo (lịch sử commit là bằng chứng đóng góp). Điền [TEAM.md](TEAM.md). Không commit bí mật (`.env`, khóa mô hình): repo công khai, lộ khóa là bị trừ điểm nặng và khóa bị thu hồi.
+Chạy `make verify` để ghi checkpoint trong `evidence/`. Báo cáo lấy số đo từ các lần chạy đó và từ ba lượt `make test`. Demo theo luồng sửa CRM, đợi Gold tăng version, hỏi doanh thu, tạo yêu cầu nâng hạn mức, duyệt và mở trace hội thoại trên Langfuse.
