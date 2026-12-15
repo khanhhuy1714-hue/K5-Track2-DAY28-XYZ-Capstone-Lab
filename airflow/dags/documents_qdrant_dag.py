@@ -18,7 +18,7 @@ from airflow import DAG
 from airflow.exceptions import AirflowFailException
 from airflow.operators.python import PythonOperator, ShortCircuitOperator
 
-PIPELINE_URL = os.getenv("PIPELINE_URL", "http://pipeline:28116").rstrip("/")
+PIPELINE_URL = os.getenv("PIPELINE_URL", "http://pipeline:8000").rstrip("/")
 PIPELINE_TOKEN = os.getenv("PIPELINE_TOKEN", "")
 
 
@@ -42,7 +42,8 @@ def _call_pipeline_step(step: str, airflow_run_id: str, timeout_s: int = 180) ->
 
 def _run_docs_bronze(**context: Any) -> bool:
     result = _call_pipeline_step("docs_bronze", context["run_id"])
-    return bool(result.get("changed", False))
+    # Continue if documents changed OR prior bronze revisions have not been indexed to Qdrant yet
+    return bool(result.get("should_continue", result.get("changed", False) or result.get("pending_publish", False)))
 
 
 def _run_step(step: str, **context: Any) -> dict[str, Any]:

@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EVIDENCE_FILE="${ROOT_DIR}/evidence/cp2-cdc.txt"
 CONNECT_URL="${CONNECT_URL:-http://127.0.0.1:28115}"
-CONNECTOR_NAME="${CONNECTOR_NAME:-vin-capstone-postgres}"
+CONNECTOR_NAME="${CONNECTOR_NAME:-day28-postgres}"
 COMPOSE_PROJECT="${COMPOSE_PROJECT:-vin-day28}"
 PG_CONTAINER="${PG_CONTAINER:-${COMPOSE_PROJECT}-postgres-1}"
 KAFKA_CONTAINER="${KAFKA_CONTAINER:-${COMPOSE_PROJECT}-kafka-1}"

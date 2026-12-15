@@ -69,11 +69,19 @@ class Settings:
             repo_root = Path(__file__).resolve().parents[3]
             default_contracts_dir = repo_root / "contracts"
 
+        litellm_key = os.getenv("LITELLM_PIPELINE_KEY", "")
+        if not litellm_key:
+            key_file = Path(os.getenv("LITELLM_API_KEY_FILE", "/keys/embed/key"))
+            if key_file.is_file():
+                litellm_key = key_file.read_text(encoding="utf-8").strip()
+        if not litellm_key:
+            litellm_key = os.getenv("LITELLM_MASTER_KEY", "")
+
         return cls(
             pipeline_token=os.getenv("PIPELINE_TOKEN", ""),
             lake_base_uri=lake_base_uri.rstrip("/"),
             minio_endpoint=os.getenv("MINIO_ENDPOINT", "http://minio:9000"),
-            minio_access_key=os.getenv("MINIO_ACCESS_KEY", os.getenv("MINIO_ROOT_USER", "minioadmin")),
+            minio_access_key=os.getenv("MINIO_ACCESS_KEY", os.getenv("MINIO_ROOT_USER", "day28")),
             minio_secret_key=os.getenv("MINIO_SECRET_KEY", os.getenv("MINIO_ROOT_PASSWORD", "")),
             minio_region=os.getenv("MINIO_REGION", "us-east-1"),
             lake_bucket=lake_bucket,
@@ -88,7 +96,7 @@ class Settings:
             pg_user=os.getenv("INGEST_DB_USER", "ingest"),
             pg_password=os.getenv("INGEST_DB_PASSWORD", os.getenv("PG_ADMIN_PASSWORD", "")),
             litellm_url=os.getenv("LITELLM_URL", "http://litellm:4000").rstrip("/"),
-            litellm_api_key=os.getenv("LITELLM_PIPELINE_KEY", os.getenv("LITELLM_MASTER_KEY", "")),
+            litellm_api_key=litellm_key,
             embed_model=os.getenv("EMBED_MODEL", "embed"),
             embed_dim=int(os.getenv("EMBED_DIM", "384")),
             embed_batch_size=int(os.getenv("EMBED_BATCH_SIZE", "16")),

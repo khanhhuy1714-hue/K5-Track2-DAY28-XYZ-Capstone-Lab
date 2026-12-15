@@ -111,10 +111,10 @@ call_step() {
   echo ""
 
   echo "--- 4. Replay Idempotency (bronze twice -> row count unchanged) ---"
-  ROWS_1="$(curl -fsS -H "Authorization: Bearer ${PIPELINE_TOKEN}" "${PIPELINE_URL}/tables" | python3 -c 'import sys,json; print(json.load(sys.stdin)["tables"]["bronze/cdc"]["rows"])')"
+  ROWS_1="$(curl -fsS -H "Authorization: Bearer ${PIPELINE_TOKEN}" "${PIPELINE_URL}/tables" | python3 -c 'import sys,json; print(json.load(sys.stdin)["bronze/cdc"]["rows"])')"
   REPLAY_OUT="$(call_step bronze "cp3-replay-1")"
   echo "${REPLAY_OUT}"
-  ROWS_2="$(curl -fsS -H "Authorization: Bearer ${PIPELINE_TOKEN}" "${PIPELINE_URL}/tables" | python3 -c 'import sys,json; print(json.load(sys.stdin)["tables"]["bronze/cdc"]["rows"])')"
+  ROWS_2="$(curl -fsS -H "Authorization: Bearer ${PIPELINE_TOKEN}" "${PIPELINE_URL}/tables" | python3 -c 'import sys,json; print(json.load(sys.stdin)["bronze/cdc"]["rows"])')"
   [ "${ROWS_1}" -eq "${ROWS_2}" ] || { echo "FAIL: Bronze rows changed on replay (${ROWS_1} -> ${ROWS_2})"; exit 1; }
   echo "PASS: Replay bronze did not duplicate rows (rows=${ROWS_2})."
   echo ""

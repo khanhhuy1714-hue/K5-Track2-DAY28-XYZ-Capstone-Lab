@@ -244,15 +244,19 @@ def test_lakehouse_pipeline_invariants(tmp_path: Path) -> None:
     assert fact_resp.json()["confirmed_total_vnd"] == expected_confirmed
     assert fact_resp.json()["gold_version"] == v1
 
-    # 2. Replay idempotency: running bronze again produces changed=False and identical row count
-    tables_before = client.get("/tables", headers=headers).json()["tables"]["bronze/cdc"]["rows"]
+    # 2. Replay idempotency: running bronze again produces changed=False, pending_publish=False, identical row count
+    tables_resp = client.get("/tables", headers=headers).json()
+    assert "bronze/cdc" in tables_resp
+    tables_before = tables_resp["bronze/cdc"]["rows"]
     r_replay = client.post("/steps/bronze", json={"airflow_run_id": "run-replay"}, headers=headers)
     assert r_replay.status_code == 200
     assert r_replay.json()["changed"] is False
-    tables_after = client.get("/tables", headers=headers).json()["tables"]["bronze/cdc"]["rows"]
+    assert r_replay.json()["pending_publish"] is False
+    assert r_replay.json()["should_continue"] is False
+    tables_after = client.get("/tables", headers=headers).json()["bronze/cdc"]["rows"]
     assert tables_before == tables_after
 
-    # 3. Contract violation (credit_vnd exceeds segment cap) -> 422 + quarantine + Gold UNCHANGED
+    # 3. Contract violation (credit_vnd exceeds segment cap) -> 422 + quarantine + Gold & Publish BLOCKED (422)
     bad_acct = {**target, "credit_vnd": 99_000_000_000}
     broker.produce("vin.crm.accounts", {"id": bad_acct["id"]}, _make_debezium_event("u", bad_acct))
     assert client.post("/steps/bronze", json={"airflow_run_id": "run-bad"}, headers=headers).json()["changed"] is True
@@ -262,22 +266,47 @@ def test_lakehouse_pipeline_invariants(tmp_path: Path) -> None:
     detail = r_bad_c.json()["detail"]
     assert any(f["id"] == "accounts_segment_credit_cap" for f in detail["failed"])
     assert Path(detail["quarantine_path"]).exists()
-    # Gold manifest version MUST still be v1
-    assert client.get("/publication", headers=headers).json()["gold_version"] == v1
 
-    # 4. Fix source -> contract passes -> Gold publishes new version v2
+    # Regression test: calling /steps/gold or /steps/publish directly after failed contract MUST return 422
+    r_blocked_gold = client.post("/steps/gold", json={"airflow_run_id": "run-bad"}, headers=headers)
+    assert r_blocked_gold.status_code == 422
+    r_blocked_pub = client.post("/steps/publish", json={"airflow_run_id": "run-bad"}, headers=headers)
+    assert r_blocked_pub.status_code == 422
+
+    # Gold manifest version, /facts, and serving MUST still be at v1 with original credit_vnd
+    assert client.get("/publication", headers=headers).json()["gold_version"] == v1
+    assert client.get(f"/facts/{target['id']}", headers=headers).json()["credit_vnd"] == target["credit_vnd"]
+    assert published_serving[target["id"]]["credit_vnd"] == target["credit_vnd"]
+
+    # 4. Fix source + mid-run failure recovery:
+    #    Bronze writes new valid event, then downstream fails; next Bronze run has changed=False
+    #    but pending_publish=True & should_continue=True so DAG recovers instead of short-circuiting!
     fixed_credit = 150_000_000 if target["segment"] == "sme" else 500_000_000
     fixed_acct = {**target, "credit_vnd": fixed_credit}
     broker.produce("vin.crm.accounts", {"id": fixed_acct["id"]}, _make_debezium_event("u", fixed_acct))
-    assert client.post("/steps/bronze", json={"airflow_run_id": "run-fix"}, headers=headers).json()["changed"] is True
-    assert client.post("/steps/silver", json={"airflow_run_id": "run-fix"}, headers=headers).status_code == 200
-    assert client.post("/steps/contract", json={"airflow_run_id": "run-fix"}, headers=headers).status_code == 200
-    assert client.post("/steps/gold", json={"airflow_run_id": "run-fix"}, headers=headers).status_code == 200
-    r_p2 = client.post("/steps/publish", json={"airflow_run_id": "run-fix"}, headers=headers)
+    r_fix_b1 = client.post("/steps/bronze", json={"airflow_run_id": "run-fix-1"}, headers=headers)
+    assert r_fix_b1.status_code == 200
+    assert r_fix_b1.json()["changed"] is True
+    # Simulate next scheduled DAG run after mid-run failure (no new Kafka events, but unpublished Bronze)
+    r_fix_b2 = client.post("/steps/bronze", json={"airflow_run_id": "run-fix-2"}, headers=headers)
+    assert r_fix_b2.status_code == 200
+    assert r_fix_b2.json()["changed"] is False
+    assert r_fix_b2.json()["pending_publish"] is True
+    assert r_fix_b2.json()["should_continue"] is True
+
+    assert client.post("/steps/silver", json={"airflow_run_id": "run-fix-2"}, headers=headers).status_code == 200
+    assert client.post("/steps/contract", json={"airflow_run_id": "run-fix-2"}, headers=headers).status_code == 200
+    assert client.post("/steps/gold", json={"airflow_run_id": "run-fix-2"}, headers=headers).status_code == 200
+    r_p2 = client.post("/steps/publish", json={"airflow_run_id": "run-fix-2"}, headers=headers)
     assert r_p2.status_code == 200
     v2 = r_p2.json()["gold_version"]
     assert v2 > v1
     assert client.get(f"/facts/{target['id']}", headers=headers).json()["credit_vnd"] == fixed_credit
+    # Now idle Bronze run cleanly short-circuits again
+    r_idle = client.post("/steps/bronze", json={"airflow_run_id": "run-idle"}, headers=headers).json()
+    assert r_idle["changed"] is False
+    assert r_idle["pending_publish"] is False
+    assert r_idle["should_continue"] is False
 
     # 5. DELETE account (op='d') + tombstone -> disappears from Silver, Gold, and serving
     del_acct = accounts[-1]
@@ -301,19 +330,31 @@ def test_lakehouse_pipeline_invariants(tmp_path: Path) -> None:
     # 6. Documents pipeline (docs_bronze -> docs_silver -> docs_contract -> docs_embed)
     assert client.post("/steps/docs_bronze", json={"airflow_run_id": "doc-1"}, headers=headers).json()["changed"] is True
     assert client.post("/steps/docs_silver", json={"airflow_run_id": "doc-1"}, headers=headers).status_code == 200
+    # Calling docs_embed BEFORE docs_contract MUST return 422
+    assert client.post("/steps/docs_embed", json={"airflow_run_id": "doc-1"}, headers=headers).status_code == 422
+    # Mid-run recovery: next docs_bronze has changed=False, pending_publish=True, should_continue=True
+    r_doc_rec = client.post("/steps/docs_bronze", json={"airflow_run_id": "doc-rec"}, headers=headers).json()
+    assert r_doc_rec["changed"] is False
+    assert r_doc_rec["pending_publish"] is True
+    assert r_doc_rec["should_continue"] is True
+
     assert client.post("/steps/docs_contract", json={"airflow_run_id": "doc-1"}, headers=headers).status_code == 200
     r_emb = client.post("/steps/docs_embed", json={"airflow_run_id": "doc-1"}, headers=headers)
     assert r_emb.status_code == 200
     assert r_emb.json()["upserted"] == 45
     assert len(qdrant_store) == 45
-    # Second docs_bronze with no changes -> changed=False
-    assert client.post("/steps/docs_bronze", json={"airflow_run_id": "doc-2"}, headers=headers).json()["changed"] is False
+    # Subsequent docs_bronze with no changes and already indexed -> should_continue=False
+    r_doc_idle = client.post("/steps/docs_bronze", json={"airflow_run_id": "doc-2"}, headers=headers).json()
+    assert r_doc_idle["changed"] is False
+    assert r_doc_idle["pending_publish"] is False
+    assert r_doc_idle["should_continue"] is False
 
-    # 7. Lineage & Prometheus metrics
+    # 7. Lineage (including top-level airflow_run_id) & Prometheus metrics
     lineage = client.get("/lineage/events?limit=50", headers=headers).json()
     assert lineage["count"] > 0
     event_types = {e["eventType"] for e in lineage["events"]}
     assert {"START", "COMPLETE", "FAIL"}.issubset(event_types)
+    assert any(e["eventType"] == "FAIL" and e.get("airflow_run_id") == "run-bad" for e in lineage["events"])
 
     metrics_text = client.get("/metrics").text
     assert "day28_pipeline_steps_total" in metrics_text
@@ -343,3 +384,25 @@ def test_airflow_dags_syntax_and_invariants() -> None:
     assert "max_active_runs=1" in docs_dag
     assert 'schedule="*/10 * * * *"' in docs_dag
     assert "docs_bronze >> docs_silver >> docs_contract >> docs_embed" in docs_dag
+
+
+def test_data_compose_yaml_sync_with_pr1() -> None:
+    import yaml
+
+    compose_doc = yaml.safe_load((REPO_ROOT / "data" / "compose.yaml").read_text(encoding="utf-8"))
+    services = compose_doc["services"]
+    expected = {
+        "kafka",
+        "connect",
+        "seed-source",
+        "register-cdc",
+        "pipeline",
+        "airflow-init",
+        "airflow-webserver",
+        "airflow-scheduler",
+    }
+    assert expected.issubset(services.keys())
+    assert services["register-cdc"]["environment"]["CONNECTOR_NAME"] == "day28-postgres"
+    assert "127.0.0.1:28116:8000" in services["pipeline"]["ports"]
+    assert "obs" in services["pipeline"]["networks"]
+

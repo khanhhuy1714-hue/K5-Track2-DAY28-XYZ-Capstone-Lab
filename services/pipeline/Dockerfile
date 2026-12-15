@@ -13,14 +13,19 @@ COPY services/pipeline/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY services/pipeline/app /app/app
+COPY services/pipeline/seed.py /app/seed.py
+COPY scripts/generate_data.py /app/generate_data.py
+COPY scripts/seed_postgres.py /app/seed_postgres.py
 COPY contracts /app/contracts
 
-RUN useradd -u 10001 -m pipeline && chown -R pipeline:pipeline /app
+RUN useradd -u 10001 -m pipeline \
+    && mkdir -p /data/generated \
+    && chown -R pipeline:pipeline /app /data/generated
 USER pipeline
 
-EXPOSE 28116
+EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=5 \
-    CMD curl -fsS http://127.0.0.1:28116/health || exit 1
+    CMD curl -fsS http://127.0.0.1:8000/health || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "28116"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

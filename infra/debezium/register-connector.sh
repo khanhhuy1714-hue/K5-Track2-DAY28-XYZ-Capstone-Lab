@@ -4,7 +4,7 @@
 set -euo pipefail
 
 CONNECT_URL="${CONNECT_URL:-http://connect:8083}"
-CONNECTOR_NAME="${CONNECTOR_NAME:-vin-capstone-postgres}"
+CONNECTOR_NAME="${CONNECTOR_NAME:-day28-postgres}"
 CONFIG_TEMPLATE="${CONFIG_TEMPLATE:-/debezium/connector-capstone.json}"
 
 PG_HOST="${PG_HOST:-postgres}"

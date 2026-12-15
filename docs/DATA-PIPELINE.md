@@ -6,9 +6,9 @@ Phụ trách: **Trần Hoàng Phát · 2A202603536** (`feat/phat-data-lakehouse`
 
 Theo yêu cầu nhất quán trong [docs/DATA-SPEC.md](DATA-SPEC.md), hệ thống áp dụng định nghĩa sau trên **tất cả** các tầng (`gold/account_facts`, `gold/region_summary`, `serving.account_features`, `GET /facts/{account_id}`, và câu trả lời của Agent):
 
-- `confirmed_orders_count` = `COUNT(*)` các đơn hàng trong `silver/orders` có `status IN ('confirmed', 'paid')`.
+- `confirmed_order_count` = `COUNT(*)` các đơn hàng trong `silver/orders` có `status IN ('confirmed', 'paid')`.
 - `confirmed_total_vnd` = `COALESCE(SUM(amount_vnd), 0)` của các đơn hàng có `status IN ('confirmed', 'paid')` (không tính đơn `draft`).
-- `open_credit_requests_count` = `COUNT(*)` các yêu cầu trong `silver/credit_requests` có `status = 'submitted'`.
+- `open_credit_requests` = `COUNT(*)` các yêu cầu trong `silver/credit_requests` có `status = 'submitted'`.
 
 ## 2. Bộ sinh dữ liệu xác định & tài liệu chính sách
 
@@ -28,13 +28,14 @@ Theo yêu cầu nhất quán trong [docs/DATA-SPEC.md](DATA-SPEC.md), hệ thố
 
 ## 4. Pipeline Lakehouse & ODCS Data Contracts
 
-- Dịch vụ FastAPI (cổng `28116`, bearer `PIPELINE_TOKEN`): [services/pipeline/](../services/pipeline/)
-  - `POST /steps/bronze`: đọc Kafka từ `(max_offset + 1)` trong `bronze/cdc`; kiểm tra envelope; sự kiện sai đẩy vào `quarantine/bronze/` và không ghi vào Bronze; trả `changed: false` khi không có sự kiện mới.
+- Dịch vụ FastAPI (cổng nội bộ `8000`, host `127.0.0.1:28116`, bearer `PIPELINE_TOKEN`): [services/pipeline/](../services/pipeline/app/main.py)
+  - `POST /steps/bronze`: đọc Kafka từ `(max_offset + 1)` trong `bronze/cdc`; kiểm tra envelope; sự kiện sai đẩy vào `quarantine/bronze/` và không ghi vào Bronze; trả `changed`, `pending_publish` và `should_continue` để DAG tự phục hồi nếu bước sau từng lỗi giữa chừng.
   - `POST /steps/silver`: dùng DuckDB lấy bản ghi mới nhất theo `key_id` (`ROW_NUMBER() OVER (PARTITION BY key_id ORDER BY offset_id DESC)`), loại bỏ `op = 'd'` và bỏ qua `tombstone`.
-  - `POST /steps/contract`: chạy 23 kiểm tra SQL theo [contracts/silver_contract.yaml](../contracts/silver_contract.yaml). Vi phạm → lưu báo cáo vào `contracts/`, bản ghi lỗi vào `quarantine/contract/`, phát OpenLineage `FAIL`, trả **HTTP 422**.
-  - `POST /steps/gold`: tổng hợp `gold/account_facts` và `gold/region_summary` bằng DuckDB, ghi Delta (tăng `version`).
-  - `POST /steps/publish`: upsert `serving.account_features` (và xóa tài khoản đã bị xóa khỏi Gold) trong **1 transaction Postgres**, ghi `manifests/latest.json`, cập nhật Prometheus gauges.
-  - `POST /steps/docs_bronze|docs_silver|docs_contract|docs_embed`: kiểm tra [contracts/documents_contract.yaml](../contracts/documents_contract.yaml), gọi LiteLLM `POST /v1/embeddings` (`model=embed`, kiểm tra đúng 384 chiều), upsert Qdrant collection `docs` (payload index `doc_id`, `category`, `min_role`) và xóa point đã bị gỡ.
+  - `POST /steps/contract`: chạy 23 kiểm tra SQL theo [contracts/silver_contract.yaml](../contracts/silver_contract.yaml). Đạt → lưu biên nhận phiên bản Silver `contracts/silver_approved.json`. Vi phạm → lưu báo cáo vào `contracts/`, bản ghi lỗi vào `quarantine/contract/`, phát OpenLineage `FAIL`, trả **HTTP 422**.
+  - `POST /steps/gold`: kiểm tra chặt phiên bản Silver hiện tại khớp `contracts/silver_approved.json` (chưa qua contract → **HTTP 422**), tổng hợp `gold/account_facts` và `gold/region_summary` bằng DuckDB, ghi Delta và `gold/build_receipt.json`.
+  - `POST /steps/publish`: kiểm tra chặt phiên bản Silver & `gold/build_receipt.json` đã qua contract (chưa đạt → **HTTP 422**), upsert `serving.account_features` trong **1 transaction Postgres**, ghi `manifests/latest.json` (kèm `bronze_version`), cập nhật Prometheus gauges.
+  - `POST /steps/docs_bronze|docs_silver|docs_contract|docs_embed`: kiểm tra [contracts/documents_contract.yaml](../contracts/documents_contract.yaml), khóa `docs_embed` theo `contracts/docs_approved.json`, gọi LiteLLM `POST /v1/embeddings` (`model=embed`, kiểm tra đúng 384 chiều), upsert Qdrant collection `docs` (payload index `doc_id`, `category`, `min_role`) và xóa point đã bị gỡ.
+- Compose data-plane ghép trực tiếp với `make up`: [data/compose.yaml](../data/compose.yaml) (`kafka`, `connect`, `seed-source`, `register-cdc`, `pipeline`, `airflow-init`, `airflow-webserver`, `airflow-scheduler`).
 - API đọc dữ liệu (luôn đọc đúng `gold_version` đã công bố trong `manifests/latest.json`):
   - `GET /publication`, `GET /facts/{account_id}`, `GET /gold/region_summary`, `GET /tables`, `GET /lineage/events?limit=20`, `GET /health`, `GET /metrics`.
 

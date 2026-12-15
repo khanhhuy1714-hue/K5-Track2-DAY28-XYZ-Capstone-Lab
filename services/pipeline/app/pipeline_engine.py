@@ -308,6 +308,10 @@ class PipelineEngine:
                 )
 
             if not valid_rows:
+                current_bronze_ver = self.storage.open_delta("bronze/cdc").version() if self.storage.table_exists("bronze/cdc") else None
+                pub = self.get_publication()
+                published_bronze_ver = pub.get("bronze_version") if pub else None
+                pending_publish = current_bronze_ver is not None and current_bronze_ver != published_bronze_ver
                 self.lineage.emit(
                     step="bronze",
                     event_type="COMPLETE",
@@ -317,7 +321,10 @@ class PipelineEngine:
                 )
                 return {
                     "changed": False,
+                    "pending_publish": pending_publish,
+                    "should_continue": pending_publish,
                     "rows": 0,
+                    "bronze_version": current_bronze_ver,
                     "quarantined": len(quarantined),
                     "quarantine_path": quarantine_path,
                 }
@@ -333,8 +340,11 @@ class PipelineEngine:
             )
             return {
                 "changed": True,
+                "pending_publish": True,
+                "should_continue": True,
                 "rows": len(valid_rows),
                 "version": version,
+                "bronze_version": version,
                 "quarantined": len(quarantined),
                 "quarantine_path": quarantine_path,
             }
@@ -552,8 +562,46 @@ class PipelineEngine:
             "report_path": report_path,
         }
 
+    def _current_silver_versions(self) -> dict[str, int]:
+        versions: dict[str, int] = {}
+        for name in ("accounts", "orders", "credit_requests"):
+            rel = f"silver/{name}"
+            if not self.storage.table_exists(rel):
+                raise RuntimeError(f"Required Silver table missing: {rel}")
+            versions[name] = int(self.storage.open_delta(rel).version())
+        return versions
+
+    def _require_approved_silver(self, step_name: str, run_id: str) -> dict[str, int]:
+        current_versions = self._current_silver_versions()
+        approval = self.storage.get_json("contracts/silver_approved.json")
+        if not approval or not approval.get("approved") or approval.get("silver_versions") != current_versions:
+            PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="silver", check=f"{step_name}_contract_gate").inc()
+            detail = [
+                {
+                    "id": f"{step_name}_requires_approved_silver",
+                    "dataset": "silver",
+                    "name": "Silver tables must pass ODCS data contract before Gold/Publish",
+                    "severity": "error",
+                    "violations": 1,
+                    "passed": False,
+                    "current_silver_versions": current_versions,
+                    "approved_silver_versions": approval.get("silver_versions") if approval else None,
+                }
+            ]
+            raise ContractViolationError(
+                message=(
+                    f"Blocked '{step_name}': current Silver versions {current_versions} "
+                    f"have not passed data contract"
+                ),
+                failed=detail,
+                report_path="",
+                quarantine_path="",
+            )
+        return current_versions
+
     def step_contract(self, run_id: str) -> dict[str, Any]:
-        return self._run_contract(
+        silver_versions = self._current_silver_versions()
+        result = self._run_contract(
             step_name="contract",
             run_id=run_id,
             contract_path=self.settings.silver_contract_path,
@@ -563,6 +611,18 @@ class PipelineEngine:
                 "silver_credit_requests": "silver/credit_requests",
             },
         )
+        self.storage.put_json(
+            "contracts/silver_approved.json",
+            {
+                "approved": True,
+                "silver_versions": silver_versions,
+                "run_id": run_id,
+                "approved_at": _utc_now_iso(),
+                "report_path": result["report_path"],
+            },
+        )
+        result["silver_versions"] = silver_versions
+        return result
 
     # ------------------------------------------------------------------
     # STEP 4: Silver -> Gold (DuckDB + Delta)
@@ -571,11 +631,17 @@ class PipelineEngine:
         inputs = ["silver/accounts", "silver/orders", "silver/credit_requests"]
         self.lineage.emit(step="gold", event_type="START", run_id=run_id, inputs=inputs)
         try:
+            approved_silver = self._require_approved_silver("gold", run_id)
+            bronze_ver = int(self.storage.open_delta("bronze/cdc").version()) if self.storage.table_exists("bronze/cdc") else None
+
             con = duckdb.connect()
             try:
-                con.register("silver_accounts", self.storage.read_delta("silver/accounts"))
-                con.register("silver_orders", self.storage.read_delta("silver/orders"))
-                con.register("silver_credit_requests", self.storage.read_delta("silver/credit_requests"))
+                con.register("silver_accounts", self.storage.read_delta("silver/accounts", version=approved_silver["accounts"]))
+                con.register("silver_orders", self.storage.read_delta("silver/orders", version=approved_silver["orders"]))
+                con.register(
+                    "silver_credit_requests",
+                    self.storage.read_delta("silver/credit_requests", version=approved_silver["credit_requests"]),
+                )
 
                 # Confirmed revenue definition: orders with status IN ('confirmed', 'paid')
                 account_facts_tbl = con.execute(
@@ -583,7 +649,7 @@ class PipelineEngine:
                     WITH order_agg AS (
                         SELECT
                             account_id,
-                            CAST(COUNT(*) FILTER (WHERE status IN ('confirmed', 'paid')) AS BIGINT) AS confirmed_orders_count,
+                            CAST(COUNT(*) FILTER (WHERE status IN ('confirmed', 'paid')) AS BIGINT) AS confirmed_order_count,
                             CAST(COALESCE(SUM(amount_vnd) FILTER (WHERE status IN ('confirmed', 'paid')), 0) AS BIGINT) AS confirmed_total_vnd
                         FROM silver_orders
                         GROUP BY account_id
@@ -591,7 +657,7 @@ class PipelineEngine:
                     req_agg AS (
                         SELECT
                             account_id,
-                            CAST(COUNT(*) FILTER (WHERE status = 'submitted') AS BIGINT) AS open_credit_requests_count
+                            CAST(COUNT(*) FILTER (WHERE status = 'submitted') AS BIGINT) AS open_credit_requests
                         FROM silver_credit_requests
                         GROUP BY account_id
                     )
@@ -602,9 +668,9 @@ class PipelineEngine:
                         a.segment,
                         a.status,
                         CAST(a.credit_vnd AS BIGINT) AS credit_vnd,
-                        CAST(COALESCE(o.confirmed_orders_count, 0) AS BIGINT) AS confirmed_orders_count,
+                        CAST(COALESCE(o.confirmed_order_count, 0) AS BIGINT) AS confirmed_order_count,
                         CAST(COALESCE(o.confirmed_total_vnd, 0) AS BIGINT) AS confirmed_total_vnd,
-                        CAST(COALESCE(r.open_credit_requests_count, 0) AS BIGINT) AS open_credit_requests_count,
+                        CAST(COALESCE(r.open_credit_requests, 0) AS BIGINT) AS open_credit_requests,
                         a.updated_at
                     FROM silver_accounts a
                     LEFT JOIN order_agg o ON a.id = o.account_id
@@ -621,9 +687,9 @@ class PipelineEngine:
                         CAST(COUNT(*) AS BIGINT) AS accounts_count,
                         CAST(COUNT(*) FILTER (WHERE status = 'active') AS BIGINT) AS active_accounts_count,
                         CAST(COALESCE(SUM(credit_vnd), 0) AS BIGINT) AS total_credit_vnd,
-                        CAST(COALESCE(SUM(confirmed_orders_count), 0) AS BIGINT) AS confirmed_orders_count,
+                        CAST(COALESCE(SUM(confirmed_order_count), 0) AS BIGINT) AS confirmed_order_count,
                         CAST(COALESCE(SUM(confirmed_total_vnd), 0) AS BIGINT) AS confirmed_total_vnd,
-                        CAST(COALESCE(SUM(open_credit_requests_count), 0) AS BIGINT) AS open_credit_requests_count
+                        CAST(COALESCE(SUM(open_credit_requests), 0) AS BIGINT) AS open_credit_requests
                     FROM gold_account_facts_tmp
                     GROUP BY region
                     ORDER BY region
@@ -634,6 +700,17 @@ class PipelineEngine:
 
             facts_ver = self.storage.write_delta("gold/account_facts", account_facts_tbl, mode="overwrite")
             region_ver = self.storage.write_delta("gold/region_summary", region_summary_tbl, mode="overwrite")
+            self.storage.put_json(
+                "gold/build_receipt.json",
+                {
+                    "gold_version": int(facts_ver),
+                    "region_summary_version": int(region_ver),
+                    "silver_versions": approved_silver,
+                    "bronze_version": bronze_ver,
+                    "run_id": run_id,
+                    "built_at": _utc_now_iso(),
+                },
+            )
 
             self.lineage.emit(
                 step="gold",
@@ -649,6 +726,7 @@ class PipelineEngine:
                 "changed": True,
                 "gold_version": facts_ver,
                 "region_summary_version": region_ver,
+                "silver_versions": approved_silver,
                 "account_facts_rows": account_facts_tbl.num_rows,
                 "region_summary_rows": region_summary_tbl.num_rows,
             }
@@ -690,39 +768,35 @@ class PipelineEngine:
                         "display_name": r["display_name"],
                         "region": r["region"],
                         "segment": r["segment"],
-                        "status": r["status"],
                         "credit_vnd": int(r["credit_vnd"]),
-                        "confirmed_orders_count": int(r["confirmed_orders_count"]),
+                        "confirmed_order_count": int(r["confirmed_order_count"]),
                         "confirmed_total_vnd": int(r["confirmed_total_vnd"]),
-                        "open_credit_requests_count": int(r["open_credit_requests_count"]),
+                        "open_credit_requests": int(r["open_credit_requests"]),
                         "gold_version": int(gold_version),
-                        "published_at": published_at,
                     }
                     for r in rows
                 ]
                 cur.executemany(
                     """
                     INSERT INTO serving.account_features (
-                        account_id, display_name, region, segment, status, credit_vnd,
-                        confirmed_orders_count, confirmed_total_vnd, open_credit_requests_count,
-                        gold_version, published_at
+                        account_id, display_name, region, segment, credit_vnd,
+                        confirmed_order_count, confirmed_total_vnd, open_credit_requests,
+                        gold_version
                     )
                     VALUES (
-                        %(account_id)s, %(display_name)s, %(region)s, %(segment)s, %(status)s, %(credit_vnd)s,
-                        %(confirmed_orders_count)s, %(confirmed_total_vnd)s, %(open_credit_requests_count)s,
-                        %(gold_version)s, %(published_at)s
+                        %(account_id)s, %(display_name)s, %(region)s, %(segment)s, %(credit_vnd)s,
+                        %(confirmed_order_count)s, %(confirmed_total_vnd)s, %(open_credit_requests)s,
+                        %(gold_version)s
                     )
                     ON CONFLICT (account_id) DO UPDATE SET
                         display_name = EXCLUDED.display_name,
                         region = EXCLUDED.region,
                         segment = EXCLUDED.segment,
-                        status = EXCLUDED.status,
                         credit_vnd = EXCLUDED.credit_vnd,
-                        confirmed_orders_count = EXCLUDED.confirmed_orders_count,
+                        confirmed_order_count = EXCLUDED.confirmed_order_count,
                         confirmed_total_vnd = EXCLUDED.confirmed_total_vnd,
-                        open_credit_requests_count = EXCLUDED.open_credit_requests_count,
-                        gold_version = EXCLUDED.gold_version,
-                        published_at = EXCLUDED.published_at
+                        open_credit_requests = EXCLUDED.open_credit_requests,
+                        gold_version = EXCLUDED.gold_version
                     """,
                     payload,
                 )
@@ -750,10 +824,41 @@ class PipelineEngine:
         inputs = ["gold/account_facts", "gold/region_summary"]
         self.lineage.emit(step="publish", event_type="START", run_id=run_id, inputs=inputs)
         try:
+            approved_silver = self._require_approved_silver("publish", run_id)
             facts_dt = self.storage.open_delta("gold/account_facts")
             region_dt = self.storage.open_delta("gold/region_summary")
             gold_version = int(facts_dt.version())
             region_version = int(region_dt.version())
+
+            receipt = self.storage.get_json("gold/build_receipt.json")
+            if (
+                not receipt
+                or receipt.get("gold_version") != gold_version
+                or receipt.get("silver_versions") != approved_silver
+            ):
+                PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="gold", check="publish_contract_gate").inc()
+                raise ContractViolationError(
+                    message=(
+                        f"Blocked 'publish': Gold version {gold_version} was not built from "
+                        f"approved Silver versions {approved_silver}"
+                    ),
+                    failed=[
+                        {
+                            "id": "publish_requires_approved_gold",
+                            "dataset": "gold",
+                            "name": "Gold must be built from contract-approved Silver before publish",
+                            "severity": "error",
+                            "violations": 1,
+                            "passed": False,
+                            "gold_version": gold_version,
+                            "receipt": receipt,
+                            "approved_silver_versions": approved_silver,
+                        }
+                    ],
+                    report_path="",
+                    quarantine_path="",
+                )
+
             rows = facts_dt.to_pyarrow_table().to_pylist()
 
             published_at = _utc_now_iso()
@@ -762,9 +867,15 @@ class PipelineEngine:
 
             self._pg_publisher(rows, gold_version, published_at)
 
+            bronze_ver = receipt.get("bronze_version")
+            if bronze_ver is None and self.storage.table_exists("bronze/cdc"):
+                bronze_ver = int(self.storage.open_delta("bronze/cdc").version())
+
             manifest = {
                 "gold_version": gold_version,
                 "region_summary_version": region_version,
+                "bronze_version": bronze_ver,
+                "silver_versions": approved_silver,
                 "published_at": published_at,
                 "published_epoch": round(published_epoch, 3),
                 "cdc_delay_seconds": cdc_delay,
@@ -860,6 +971,14 @@ class PipelineEngine:
                     )
 
             if not to_append:
+                current_docs_ver = (
+                    int(self.storage.open_delta("bronze/documents").version())
+                    if self.storage.table_exists("bronze/documents")
+                    else None
+                )
+                docs_pub = self.storage.get_json("manifests/docs_latest.json")
+                published_docs_ver = docs_pub.get("docs_bronze_version") if docs_pub else None
+                pending_publish = current_docs_ver is not None and current_docs_ver != published_docs_ver
                 self.lineage.emit(
                     step="docs_bronze",
                     event_type="COMPLETE",
@@ -867,7 +986,12 @@ class PipelineEngine:
                     inputs=[str(src)],
                     outputs=[{"name": "bronze/documents", "rowCount": 0}],
                 )
-                return {"changed": False, "rows": 0}
+                return {
+                    "changed": False,
+                    "pending_publish": pending_publish,
+                    "should_continue": pending_publish,
+                    "rows": 0,
+                }
 
             arrow_tbl = pa.Table.from_pylist(to_append, schema=BRONZE_DOCS_SCHEMA)
             ver = self.storage.write_delta("bronze/documents", arrow_tbl, mode="append")
@@ -878,7 +1002,13 @@ class PipelineEngine:
                 inputs=[str(src)],
                 outputs=[{"name": "bronze/documents", "rowCount": len(to_append), "version": ver}],
             )
-            return {"changed": True, "rows": len(to_append), "version": ver}
+            return {
+                "changed": True,
+                "pending_publish": True,
+                "should_continue": True,
+                "rows": len(to_append),
+                "version": ver,
+            }
         except Exception as exc:
             self.lineage.emit(step="docs_bronze", event_type="FAIL", run_id=run_id, extra_facets={"error": str(exc)})
             raise
@@ -935,12 +1065,25 @@ class PipelineEngine:
             raise
 
     def step_docs_contract(self, run_id: str) -> dict[str, Any]:
-        return self._run_contract(
+        docs_ver = int(self.storage.open_delta("silver/documents").version())
+        result = self._run_contract(
             step_name="docs_contract",
             run_id=run_id,
             contract_path=self.settings.docs_contract_path,
             tables={"silver_documents": "silver/documents"},
         )
+        self.storage.put_json(
+            "contracts/docs_approved.json",
+            {
+                "approved": True,
+                "silver_documents_version": docs_ver,
+                "run_id": run_id,
+                "approved_at": _utc_now_iso(),
+                "report_path": result["report_path"],
+            },
+        )
+        result["silver_documents_version"] = docs_ver
+        return result
 
     def _default_embed_texts(self, texts: list[str]) -> list[list[float]]:
         headers = {"Content-Type": "application/json"}
@@ -1064,7 +1207,29 @@ class PipelineEngine:
     def step_docs_embed(self, run_id: str) -> dict[str, Any]:
         self.lineage.emit(step="docs_embed", event_type="START", run_id=run_id, inputs=["silver/documents"])
         try:
-            docs_tbl = self.storage.read_delta("silver/documents")
+            docs_ver = int(self.storage.open_delta("silver/documents").version())
+            approval = self.storage.get_json("contracts/docs_approved.json")
+            if not approval or not approval.get("approved") or approval.get("silver_documents_version") != docs_ver:
+                PIPELINE_CONTRACT_FAILURES_TOTAL.labels(dataset="documents", check="docs_embed_contract_gate").inc()
+                raise ContractViolationError(
+                    message=f"Blocked 'docs_embed': silver/documents version {docs_ver} has not passed docs_contract",
+                    failed=[
+                        {
+                            "id": "docs_embed_requires_approved_silver",
+                            "dataset": "documents",
+                            "name": "silver/documents must pass docs_contract before embedding",
+                            "severity": "error",
+                            "violations": 1,
+                            "passed": False,
+                            "current_version": docs_ver,
+                            "approved_version": approval.get("silver_documents_version") if approval else None,
+                        }
+                    ],
+                    report_path="",
+                    quarantine_path="",
+                )
+
+            docs_tbl = self.storage.read_delta("silver/documents", version=docs_ver)
             docs = docs_tbl.to_pylist()
             texts = [f"{d['title']}\n\n{d['content']}" for d in docs]
             vectors = self._embedder(texts)
@@ -1075,6 +1240,23 @@ class PipelineEngine:
                     raise ValueError(f"Embedding dimension mismatch: expected {self.settings.embed_dim}, got {len(vec)}")
 
             stats = self._qdrant_syncer(docs, vectors)
+            docs_bronze_ver = (
+                int(self.storage.open_delta("bronze/documents").version())
+                if self.storage.table_exists("bronze/documents")
+                else None
+            )
+            self.storage.put_json(
+                "manifests/docs_latest.json",
+                {
+                    "docs_bronze_version": docs_bronze_ver,
+                    "silver_documents_version": docs_ver,
+                    "collection": self.settings.qdrant_collection,
+                    "upserted": stats["upserted"],
+                    "deleted": stats["deleted"],
+                    "published_at": _utc_now_iso(),
+                    "run_id": run_id,
+                },
+            )
             self.lineage.emit(
                 step="docs_embed",
                 event_type="COMPLETE",
@@ -1138,7 +1320,8 @@ class PipelineEngine:
             "bronze/documents",
             "silver/documents",
         ]
-        return {
-            "tables": {name: self.storage.delta_info(name) for name in tracked},
-            "publication": self.get_publication(),
-        }
+        # Top-level table keys match scripts/lab.py & scripts/verify.py:
+        # e.g. pipeline("/tables")["bronze/cdc"]["rows"]
+        result: dict[str, Any] = {name: self.storage.delta_info(name) for name in tracked}
+        result["publication"] = self.get_publication()
+        return result

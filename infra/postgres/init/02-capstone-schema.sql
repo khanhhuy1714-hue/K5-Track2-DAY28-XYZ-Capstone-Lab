@@ -44,19 +44,17 @@ CREATE TABLE IF NOT EXISTS erp.credit_requests (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Serving table published atomically from Gold
+-- Serving table published atomically from Gold (aligned with platform/postgres/10-bootstrap.sh)
 CREATE TABLE IF NOT EXISTS serving.account_features (
-    account_id                 TEXT PRIMARY KEY,
-    display_name               TEXT NOT NULL,
-    region                     TEXT NOT NULL,
-    segment                    TEXT NOT NULL,
-    status                     TEXT NOT NULL,
-    credit_vnd                 BIGINT NOT NULL,
-    confirmed_orders_count     INTEGER NOT NULL,
-    confirmed_total_vnd        BIGINT NOT NULL,
-    open_credit_requests_count INTEGER NOT NULL,
-    gold_version               BIGINT NOT NULL,
-    published_at               TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    account_id            TEXT PRIMARY KEY,
+    display_name          TEXT NOT NULL,
+    region                TEXT NOT NULL,
+    segment               TEXT NOT NULL,
+    credit_vnd            BIGINT NOT NULL,
+    confirmed_order_count BIGINT NOT NULL,
+    confirmed_total_vnd   BIGINT NOT NULL,
+    open_credit_requests  BIGINT NOT NULL,
+    gold_version          BIGINT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_account_id ON erp.orders(account_id);

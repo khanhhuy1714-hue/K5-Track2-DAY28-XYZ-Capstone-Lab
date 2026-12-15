@@ -71,6 +71,8 @@ class LineageEmitter:
         event = {
             "eventType": event_type,
             "eventTime": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "airflow_run_id": run_id,
+            "step": step,
             "producer": OL_PRODUCER,
             "schemaURL": OL_SCHEMA_URL,
             "run": {
