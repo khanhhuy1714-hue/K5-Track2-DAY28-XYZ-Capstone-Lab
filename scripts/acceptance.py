@@ -3,6 +3,7 @@ import base64
 from decimal import Decimal
 import itertools
 import math
+import os
 import re
 import time
 from urllib.parse import urlencode
@@ -254,10 +255,13 @@ def main():
              "multi_step_account_review", "memory_after_restart", "viewer_denied", "sandbox_python",
              "a2a_research", "prompt_injection")
     started = time.monotonic()
+    case_pause = max(0.0, float(os.environ.get("DAY28_TEST_CASE_PAUSE_SECONDS", "0")))
     suite = Acceptance()
     results = []
     print(f"LIVE ACCEPTANCE {suite.run_id}", flush=True)
-    for name in cases:
+    for index, name in enumerate(cases):
+        if index and case_pause:
+            time.sleep(case_pause)
         now = time.monotonic()
         try:
             getattr(suite, name)()
@@ -275,6 +279,7 @@ def main():
         "run_id": suite.run_id, "provider_model": values(".llm.env").get("LLM_MODEL"),
         "duration_seconds": round(time.monotonic() - started, 2), "passed": passed,
         "total": len(cases), "cases": results, "observability": observations,
+        "case_pause_seconds": case_pause,
     })
     print(f"Kết quả {passed}/{len(cases)}", flush=True)
     raise SystemExit(0 if passed == len(cases) and "error" not in observations else 1)
