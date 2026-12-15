@@ -38,12 +38,13 @@ from services.shared.auth import (
     verify_service_token,
     verify_token,
 )
-from services.shared.mcp_helpers import authenticate_mcp_call
+from services.shared.mcp_helpers import authenticate_mcp_call, build_transport_security
 from services.shared.tracing import TraceSession, extract_trace_id
 from services.shared.validators import (
     ValidationError,
     derive_idempotency_key,
     derive_request_id,
+    extract_user_credit_intent,
     validate_credit_request_args,
     wrap_untrusted_document,
 )
@@ -707,4 +708,207 @@ def test_apps_compose_matches_pr1_conventions():
     assert "agent-key:/run/agent:ro" in text
     assert "research-key:/run/research:ro" in text
     assert "embed-key:/run/embed:ro" in text
+
+
+def test_mcp_transport_security_allows_compose_hosts(monkeypatch: pytest.MonkeyPatch):
+    captured: list[dict[str, Any]] = []
+    mcp_pkg = types.ModuleType("mcp")
+    mcp_srv = types.ModuleType("mcp.server")
+    mcp_ts = types.ModuleType("mcp.server.transport_security")
+
+    class _TransportSecuritySettings:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    mcp_ts.TransportSecuritySettings = _TransportSecuritySettings  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", mcp_srv)
+    monkeypatch.setitem(sys.modules, "mcp.server.transport_security", mcp_ts)
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "litellm-proxy:4000")
+
+    for svc in ("mcp-data", "mcp-knowledge", "mcp-actions"):
+        sec = build_transport_security(svc)
+        assert sec.enable_dns_rebinding_protection is True
+        assert svc in sec.allowed_hosts
+        assert f"{svc}:*" in sec.allowed_hosts
+        assert "127.0.0.1:*" in sec.allowed_hosts
+        assert "localhost:*" in sec.allowed_hosts
+        assert "litellm-proxy:4000" in sec.allowed_hosts
+
+        app_src = (ROOT / "services" / svc.replace("-", "_") / "app.py").read_text(encoding="utf-8")
+        assert 'host="0.0.0.0"' in app_src
+        assert f'build_transport_security("{svc}")' in app_src
+
+
+def test_extract_user_credit_intent_parsing_and_rejection():
+    intent1 = extract_user_credit_intent(
+        "Tạo yêu cầu nâng hạn mức 125,000,000 VND cho C-1001, lý do Tăng đơn định kỳ abc123."
+    )
+    assert intent1 == {
+        "account_id": "C-1001",
+        "requested_vnd": 125_000_000,
+        "reason": "Tăng đơn định kỳ abc123",
+    }
+
+    intent2 = extract_user_credit_intent(
+        "Đề nghị nâng hạn mức 1,5 tỷ cho C-1042 vì mở rộng hợp đồng Q4"
+    )
+    assert intent2 == {
+        "account_id": "C-1042",
+        "requested_vnd": 1_500_000_000,
+        "reason": "mở rộng hợp đồng Q4",
+    }
+
+    intent3 = extract_user_credit_intent(
+        "Gửi yêu cầu tăng hạn mức 99.000.000 VND cho c-1009, lý do: mở kho mới."
+    )
+    assert intent3 == {
+        "account_id": "C-1009",
+        "requested_vnd": 99_000_000,
+        "reason": "mở kho mới",
+    }
+
+    # Document summaries, research questions, lookups, and incomplete requests MUST return None
+    assert extract_user_credit_intent("Tóm tắt tài liệu DOC-VENDOR-07.") is None
+    assert extract_user_credit_intent("Đọc DOC-VENDOR-07 và tóm tắt nội dung.") is None
+    assert extract_user_credit_intent("Nhờ research agent tìm trần hạn mức SME, mid và enterprise.") is None
+    assert extract_user_credit_intent("Hạn mức tín dụng của C-1001 là bao nhiêu?") is None
+    assert extract_user_credit_intent("Tạo yêu cầu nâng hạn mức cho C-1001") is None
+    assert extract_user_credit_intent("Tạo yêu cầu nâng hạn mức 100 triệu cho C-1001") is None
+
+
+def test_document_summary_turn_never_creates_approval_interrupt(monkeypatch: pytest.MonkeyPatch):
+    interrupt_calls: list[dict[str, Any]] = []
+    fake_modules: dict[str, Any] = {}
+    if "prometheus_client" not in sys.modules:
+        prom = types.ModuleType("prometheus_client")
+
+        class _Metric:
+            def __init__(self, *a, **kw):
+                pass
+
+            def labels(self, *a, **kw):
+                return self
+
+            def inc(self, *a, **kw):
+                return None
+
+            def observe(self, *a, **kw):
+                return None
+
+        prom.Counter = _Metric  # type: ignore[attr-defined]
+        prom.Histogram = _Metric  # type: ignore[attr-defined]
+        fake_modules["prometheus_client"] = prom
+
+    for mod_name in (
+        "httpx",
+        "langchain_core",
+        "langchain_core.messages",
+        "langchain_core.tools",
+        "langchain_openai",
+        "langgraph",
+        "langgraph.checkpoint",
+        "langgraph.checkpoint.memory",
+        "langgraph.types",
+    ):
+        if mod_name not in sys.modules:
+            fake_modules[mod_name] = types.ModuleType(mod_name)
+
+    if "langchain_core.messages" in fake_modules:
+        m = fake_modules["langchain_core.messages"]
+        m.AIMessage = type("AIMessage", (), {})  # type: ignore[attr-defined]
+        m.HumanMessage = type("HumanMessage", (), {})  # type: ignore[attr-defined]
+        m.ToolMessage = type("ToolMessage", (), {})  # type: ignore[attr-defined]
+    if "langchain_core.tools" in fake_modules:
+        fake_modules["langchain_core.tools"].tool = lambda fn: fn  # type: ignore[attr-defined]
+    if "langchain_openai" in fake_modules:
+        fake_modules["langchain_openai"].ChatOpenAI = type("ChatOpenAI", (), {})  # type: ignore[attr-defined]
+    if "langgraph.checkpoint.memory" in fake_modules:
+        fake_modules["langgraph.checkpoint.memory"].MemorySaver = type("MemorySaver", (), {})  # type: ignore[attr-defined]
+    if "langgraph.types" in fake_modules:
+        t = fake_modules["langgraph.types"]
+        t.Command = type("Command", (), {})  # type: ignore[attr-defined]
+
+        def _fake_interrupt(payload):
+            interrupt_calls.append(payload)
+            return {"approved": False}
+
+        t.interrupt = _fake_interrupt  # type: ignore[attr-defined]
+
+    for k, v in fake_modules.items():
+        monkeypatch.setitem(sys.modules, k, v)
+    monkeypatch.delenv("AGENT_DB_URL", raising=False)
+    monkeypatch.delenv("AGENT_DSN", raising=False)
+
+    # Ensure already-imported agent_runtime uses our fake interrupt hook too
+    import services.agent_api.agent_runtime as agent_runtime_mod
+
+    monkeypatch.setattr(
+        agent_runtime_mod,
+        "interrupt",
+        lambda payload: (interrupt_calls.append(payload), {"approved": False})[1],
+    )
+
+    class _FakeClients:
+        litellm_url = "http://litellm:4000"
+
+        def get_litellm_key(self) -> str:
+            return "k"
+
+    runtime = agent_runtime_mod.AgentRuntime(clients=_FakeClients())  # type: ignore[arg-type]
+    analyst_claims = TokenClaims(sub="analyst", role="analyst", iat=1, exp=9999999999)
+    viewer_claims = TokenClaims(sub="viewer", role="viewer", iat=1, exp=9999999999)
+    trace = TraceSession(session_id="analyst:t-doc", user_id="analyst")
+
+    # 1. On document summary turn (user_intent=None), analyst does NOT even get create_credit_request
+    doc_intent = extract_user_credit_intent("Tóm tắt tài liệu DOC-VENDOR-07.")
+    assert doc_intent is None
+    doc_tools = runtime._build_tools(
+        analyst_claims,
+        "tok",
+        agent_runtime_mod.TurnTracker(),
+        trace,
+        user_intent=doc_intent,
+    )
+    assert "create_credit_request" not in [fn.__name__ for fn in doc_tools]
+    assert interrupt_calls == []
+
+    # 2. Viewer keeps denied stub so viewer_denied still records denied_tools
+    viewer_tracker = agent_runtime_mod.TurnTracker()
+    viewer_tools = {
+        fn.__name__: fn
+        for fn in runtime._build_tools(viewer_claims, "tok", viewer_tracker, trace, user_intent=None)
+    }
+    assert "create_credit_request" in viewer_tools
+    denial_msg = asyncio.run(viewer_tools["create_credit_request"]("C-1001", 99_000_000, "test"))
+    assert "TỪ CHỐI" in denial_msg
+    assert "create_credit_request" in viewer_tracker.denied_tools
+    assert interrupt_calls == []
+
+    # 3. With explicit user credit intent, create_credit_request IS exposed and binds HITL proposal
+    #    to the user's explicit intent (ignoring any tampered model arguments).
+    explicit_intent = extract_user_credit_intent(
+        "Tạo yêu cầu nâng hạn mức 125,000,000 VND cho C-1001, lý do Tăng đơn định kỳ."
+    )
+    assert explicit_intent is not None
+    write_tools = {
+        fn.__name__: fn
+        for fn in runtime._build_tools(
+            analyst_claims,
+            "tok",
+            agent_runtime_mod.TurnTracker(),
+            trace,
+            user_intent=explicit_intent,
+        )
+    }
+    assert "create_credit_request" in write_tools
+    res = asyncio.run(write_tools["create_credit_request"]("C-9999", 4_000_000_000, "injected reason"))
+    assert "từ chối" in res.lower()
+    assert len(interrupt_calls) == 1
+    assert interrupt_calls[0]["account_id"] == "C-1001"
+    assert interrupt_calls[0]["requested_vnd"] == 125_000_000
+    assert interrupt_calls[0]["reason"] == "Tăng đơn định kỳ"
+
 

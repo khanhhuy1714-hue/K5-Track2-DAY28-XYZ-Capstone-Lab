@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import os
 from typing import Any
 
 from services.shared.auth import (
@@ -15,6 +16,31 @@ from services.shared.auth import (
 )
 
 current_auth_header: ContextVar[str | None] = ContextVar("current_auth_header", default=None)
+
+
+def build_transport_security(service_name: str) -> Any:
+    """Build TransportSecuritySettings allowing Docker Compose & loopback hostnames."""
+    from mcp.server.transport_security import TransportSecuritySettings  # type: ignore[import-not-found]
+
+    allowed = [
+        service_name,
+        f"{service_name}:*",
+        "127.0.0.1",
+        "127.0.0.1:*",
+        "localhost",
+        "localhost:*",
+        "[::1]",
+        "[::1]:*",
+    ]
+    extra = os.environ.get("MCP_ALLOWED_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in allowed:
+            allowed.append(cleaned)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed,
+    )
 
 
 class AuthHeaderMiddleware:

@@ -13,7 +13,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from services.mcp_data.handlers import McpDataHandlers
-from services.shared.mcp_helpers import AuthHeaderMiddleware, safe_authenticate_ctx
+from services.shared.mcp_helpers import (
+    AuthHeaderMiddleware,
+    build_transport_security,
+    safe_authenticate_ctx,
+)
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 
@@ -28,7 +32,13 @@ TOOL_DENIED = Counter(
     ["tool", "role"],
 )
 
-mcp = FastMCP("mcp-data", stateless_http=True, json_response=True)
+mcp = FastMCP(
+    "mcp-data",
+    host="0.0.0.0",
+    stateless_http=True,
+    json_response=True,
+    transport_security=build_transport_security("mcp-data"),
+)
 handlers = McpDataHandlers()
 
 

@@ -33,6 +33,7 @@ from services.shared.tracing import TraceSession
 from services.shared.validators import (
     ValidationError,
     derive_idempotency_key,
+    extract_user_credit_intent,
     validate_credit_request_args,
     wrap_untrusted_document,
 )
@@ -138,6 +139,16 @@ def validate_hitl_credit_args(
         idempotency_key=None,
     )
     return clean_acc, clean_vnd, clean_reason
+
+
+def _last_user_message(messages: list[Any]) -> str:
+    """Return text of the most recent HumanMessage in a checkpoint history."""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage) or getattr(msg, "type", None) == "human":
+            txt = _message_to_text(msg)
+            if txt:
+                return txt
+    return ""
 
 
 def _build_async_checkpointer() -> tuple[Any, Any | None]:
@@ -246,6 +257,7 @@ class AgentRuntime:
         raw_jwt: str,
         tracker: TurnTracker,
         trace: TraceSession,
+        user_intent: dict[str, Any] | None = None,
     ) -> list[Any]:
         clients = self.clients
 
@@ -353,11 +365,16 @@ class AgentRuntime:
             """
             if claims.role not in TOOL_ROLES["create_credit_request"]:
                 return _denied_msg("create_credit_request")
+            if user_intent is None:
+                return (
+                    "TỪ CHỐI: Chỉ được phép đề xuất tạo yêu cầu nâng hạn mức khi lượt hỏi hiện tại "
+                    "của người dùng nêu trực tiếp mã khách (C-xxxx), số tiền (VND) và lý do."
+                )
             try:
                 clean_acc, clean_vnd, clean_reason = validate_hitl_credit_args(
-                    account_id=account_id,
-                    requested_vnd=requested_vnd,
-                    reason=reason,
+                    account_id=str(user_intent["account_id"]),
+                    requested_vnd=int(user_intent["requested_vnd"]),
+                    reason=str(user_intent["reason"]),
                 )
             except ValidationError as exc:
                 return f"THAM SỐ KHÔNG HỢP LỆ: {exc}"
@@ -432,7 +449,7 @@ class AgentRuntime:
                 ensure_ascii=False,
             )
 
-        return [
+        tools: list[Any] = [
             describe_dataset,
             read_crm,
             read_erp,
@@ -440,10 +457,14 @@ class AgentRuntime:
             get_lineage,
             search_documents,
             get_document,
-            create_credit_request,
             run_python,
             ask_research_agent,
         ]
+        # Only expose create_credit_request to write roles when the user's current turn
+        # explicitly requests a credit-limit change; keep denied stub for viewer RBAC checks.
+        if claims.role not in TOOL_ROLES["create_credit_request"] or user_intent is not None:
+            tools.append(create_credit_request)
+        return tools
 
     async def invoke_chat(
         self,
@@ -461,7 +482,14 @@ class AgentRuntime:
         async with self._get_thread_lock(thread_key):
             with trace:
                 try:
-                    tools = self._build_tools(claims, raw_jwt, tracker, trace)
+                    user_intent = extract_user_credit_intent(message)
+                    tools = self._build_tools(
+                        claims,
+                        raw_jwt,
+                        tracker,
+                        trace,
+                        user_intent=user_intent,
+                    )
                     model = self._build_model(traceparent=trace.traceparent)
                     graph = _create_langgraph_agent(
                         model=model,
@@ -520,7 +548,22 @@ class AgentRuntime:
         async with self._get_thread_lock(thread_key):
             with trace:
                 try:
-                    tools = self._build_tools(claims, raw_jwt, tracker, trace)
+                    config = {"configurable": {"thread_id": thread_key}}
+                    tup = await self.checkpointer.aget_tuple(config)
+                    if tup is None:
+                        raise LookupError(f"Không tìm thấy thread '{thread_id}'.")
+                    ckpt_msgs = list(((tup.checkpoint or {}).get("channel_values") or {}).get("messages", []))
+                    if not ckpt_msgs:
+                        raise LookupError(f"Không tìm thấy thread '{thread_id}'.")
+
+                    user_intent = extract_user_credit_intent(_last_user_message(ckpt_msgs))
+                    tools = self._build_tools(
+                        claims,
+                        raw_jwt,
+                        tracker,
+                        trace,
+                        user_intent=user_intent,
+                    )
                     model = self._build_model(traceparent=trace.traceparent)
                     graph = _create_langgraph_agent(
                         model=model,
@@ -528,7 +571,6 @@ class AgentRuntime:
                         system_prompt=build_system_prompt(claims.sub, claims.role),
                         checkpointer=self.checkpointer,
                     )
-                    config = {"configurable": {"thread_id": thread_key}}
                     prev_state = await graph.aget_state(config)
                     prev_msgs = list((prev_state.values or {}).get("messages", [])) if prev_state else []
                     if not prev_msgs:
