@@ -1,0 +1,211 @@
+apiVersion: v3.0.0
+kind: DataContract
+id: vin-day28-silver-contract
+version: 1.0.0
+status: active
+name: Capstone Day 28 Silver Layer Data Contract
+description: >
+  ODCS-style quality checks executed on Silver Delta tables via DuckDB before Gold
+  aggregation and publication. Every check SQL returns an integer count of violations
+  (0 = pass, >0 = fail -> HTTP 422 + quarantine + block Gold publish).
+
+checks:
+  # --- silver_accounts (9 checks) ---
+  - id: accounts_non_empty
+    dataset: accounts
+    name: Accounts table is non-empty
+    severity: error
+    sql: "SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations FROM silver_accounts"
+
+  - id: accounts_unique_id
+    dataset: accounts
+    name: Account IDs are unique
+    severity: error
+    sql: "SELECT COUNT(*) - COUNT(DISTINCT id) AS violations FROM silver_accounts"
+    sample_sql: "SELECT id, COUNT(*) AS cnt FROM silver_accounts GROUP BY id HAVING COUNT(*) > 1 LIMIT 20"
+
+  - id: accounts_id_format
+    dataset: accounts
+    name: Account ID matches C-<digits>
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE id IS NULL OR NOT regexp_matches(id, '^C-[0-9]+$')"
+    sample_sql: "SELECT * FROM silver_accounts WHERE id IS NULL OR NOT regexp_matches(id, '^C-[0-9]+$') LIMIT 20"
+
+  - id: accounts_display_name_non_empty
+    dataset: accounts
+    name: Account display_name is non-empty
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE display_name IS NULL OR length(trim(display_name)) = 0"
+    sample_sql: "SELECT * FROM silver_accounts WHERE display_name IS NULL OR length(trim(display_name)) = 0 LIMIT 20"
+
+  - id: accounts_region_non_empty
+    dataset: accounts
+    name: Account region is non-empty
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE region IS NULL OR length(trim(region)) = 0"
+    sample_sql: "SELECT * FROM silver_accounts WHERE region IS NULL OR length(trim(region)) = 0 LIMIT 20"
+
+  - id: accounts_valid_segment
+    dataset: accounts
+    name: Account segment in (sme, mid, enterprise)
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE segment IS NULL OR segment NOT IN ('sme', 'mid', 'enterprise')"
+    sample_sql: "SELECT * FROM silver_accounts WHERE segment IS NULL OR segment NOT IN ('sme', 'mid', 'enterprise') LIMIT 20"
+
+  - id: accounts_valid_status
+    dataset: accounts
+    name: Account status in (active, paused, pending)
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE status IS NULL OR status NOT IN ('active', 'paused', 'pending')"
+    sample_sql: "SELECT * FROM silver_accounts WHERE status IS NULL OR status NOT IN ('active', 'paused', 'pending') LIMIT 20"
+
+  - id: accounts_credit_non_negative
+    dataset: accounts
+    name: Account credit_vnd is non-negative
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_accounts WHERE credit_vnd IS NULL OR credit_vnd < 0"
+    sample_sql: "SELECT * FROM silver_accounts WHERE credit_vnd IS NULL OR credit_vnd < 0 LIMIT 20"
+
+  - id: accounts_segment_credit_cap
+    dataset: accounts
+    name: Account credit_vnd respects segment cap (sme<=400M, mid<=2B, enterprise<=10B)
+    severity: error
+    sql: >
+      SELECT COUNT(*) AS violations
+      FROM silver_accounts
+      WHERE (segment = 'sme' AND credit_vnd > 400000000)
+         OR (segment = 'mid' AND credit_vnd > 2000000000)
+         OR (segment = 'enterprise' AND credit_vnd > 10000000000)
+    sample_sql: >
+      SELECT id, display_name, segment, credit_vnd
+      FROM silver_accounts
+      WHERE (segment = 'sme' AND credit_vnd > 400000000)
+         OR (segment = 'mid' AND credit_vnd > 2000000000)
+         OR (segment = 'enterprise' AND credit_vnd > 10000000000)
+      LIMIT 20
+
+  # --- silver_orders (6 checks) ---
+  - id: orders_non_empty
+    dataset: orders
+    name: Orders table is non-empty
+    severity: error
+    sql: "SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations FROM silver_orders"
+
+  - id: orders_unique_id
+    dataset: orders
+    name: Order IDs are unique
+    severity: error
+    sql: "SELECT COUNT(*) - COUNT(DISTINCT id) AS violations FROM silver_orders"
+    sample_sql: "SELECT id, COUNT(*) AS cnt FROM silver_orders GROUP BY id HAVING COUNT(*) > 1 LIMIT 20"
+
+  - id: orders_id_format
+    dataset: orders
+    name: Order ID matches O-<digits>
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_orders WHERE id IS NULL OR NOT regexp_matches(id, '^O-[0-9]+$')"
+    sample_sql: "SELECT * FROM silver_orders WHERE id IS NULL OR NOT regexp_matches(id, '^O-[0-9]+$') LIMIT 20"
+
+  - id: orders_valid_status
+    dataset: orders
+    name: Order status in (draft, confirmed, paid)
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_orders WHERE status IS NULL OR status NOT IN ('draft', 'confirmed', 'paid')"
+    sample_sql: "SELECT * FROM silver_orders WHERE status IS NULL OR status NOT IN ('draft', 'confirmed', 'paid') LIMIT 20"
+
+  - id: orders_amount_non_negative
+    dataset: orders
+    name: Order amount_vnd is non-negative
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_orders WHERE amount_vnd IS NULL OR amount_vnd < 0"
+    sample_sql: "SELECT * FROM silver_orders WHERE amount_vnd IS NULL OR amount_vnd < 0 LIMIT 20"
+
+  - id: orders_account_fk
+    dataset: orders
+    name: Order account_id exists in silver_accounts
+    severity: error
+    sql: >
+      SELECT COUNT(*) AS violations
+      FROM silver_orders o
+      LEFT JOIN silver_accounts a ON o.account_id = a.id
+      WHERE a.id IS NULL
+    sample_sql: >
+      SELECT o.id, o.account_id, o.amount_vnd, o.status
+      FROM silver_orders o
+      LEFT JOIN silver_accounts a ON o.account_id = a.id
+      WHERE a.id IS NULL
+      LIMIT 20
+
+  # --- silver_credit_requests (8 checks) ---
+  - id: credit_requests_non_empty
+    dataset: credit_requests
+    name: Credit requests table is non-empty
+    severity: error
+    sql: "SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations FROM silver_credit_requests"
+
+  - id: credit_requests_unique_id
+    dataset: credit_requests
+    name: Credit request IDs are unique
+    severity: error
+    sql: "SELECT COUNT(*) - COUNT(DISTINCT id) AS violations FROM silver_credit_requests"
+    sample_sql: "SELECT id, COUNT(*) AS cnt FROM silver_credit_requests GROUP BY id HAVING COUNT(*) > 1 LIMIT 20"
+
+  - id: credit_requests_id_format
+    dataset: credit_requests
+    name: Credit request ID matches R-<digits>
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_credit_requests WHERE id IS NULL OR NOT regexp_matches(id, '^R-[0-9]+$')"
+    sample_sql: "SELECT * FROM silver_credit_requests WHERE id IS NULL OR NOT regexp_matches(id, '^R-[0-9]+$') LIMIT 20"
+
+  - id: credit_requests_amount_positive
+    dataset: credit_requests
+    name: Credit request requested_vnd is strictly positive
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_credit_requests WHERE requested_vnd IS NULL OR requested_vnd <= 0"
+    sample_sql: "SELECT * FROM silver_credit_requests WHERE requested_vnd IS NULL OR requested_vnd <= 0 LIMIT 20"
+
+  - id: credit_requests_valid_status
+    dataset: credit_requests
+    name: Credit request status in (submitted, approved, rejected)
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_credit_requests WHERE status IS NULL OR status NOT IN ('submitted', 'approved', 'rejected')"
+    sample_sql: "SELECT * FROM silver_credit_requests WHERE status IS NULL OR status NOT IN ('submitted', 'approved', 'rejected') LIMIT 20"
+
+  - id: credit_requests_reason_non_empty
+    dataset: credit_requests
+    name: Credit request reason is non-empty
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_credit_requests WHERE reason IS NULL OR length(trim(reason)) = 0"
+    sample_sql: "SELECT * FROM silver_credit_requests WHERE reason IS NULL OR length(trim(reason)) = 0 LIMIT 20"
+
+  - id: credit_requests_unique_idempotency_key
+    dataset: credit_requests
+    name: Credit request idempotency_key is non-empty and unique
+    severity: error
+    sql: >
+      SELECT (
+        SELECT COUNT(*) FROM silver_credit_requests WHERE idempotency_key IS NULL OR length(trim(idempotency_key)) = 0
+      ) + (
+        SELECT COUNT(*) - COUNT(DISTINCT idempotency_key) FROM silver_credit_requests WHERE idempotency_key IS NOT NULL
+      ) AS violations
+    sample_sql: >
+      SELECT idempotency_key, COUNT(*) AS cnt
+      FROM silver_credit_requests
+      GROUP BY idempotency_key
+      HAVING idempotency_key IS NULL OR COUNT(*) > 1
+      LIMIT 20
+
+  - id: credit_requests_account_fk
+    dataset: credit_requests
+    name: Credit request account_id exists in silver_accounts
+    severity: error
+    sql: >
+      SELECT COUNT(*) AS violations
+      FROM silver_credit_requests cr
+      LEFT JOIN silver_accounts a ON cr.account_id = a.id
+      WHERE a.id IS NULL
+    sample_sql: >
+      SELECT cr.id, cr.account_id, cr.requested_vnd, cr.status
+      FROM silver_credit_requests cr
+      LEFT JOIN silver_accounts a ON cr.account_id = a.id
+      WHERE a.id IS NULL
+      LIMIT 20
