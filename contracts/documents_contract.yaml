@@ -1,0 +1,67 @@
+apiVersion: v3.0.0
+kind: DataContract
+id: vin-day28-documents-contract
+version: 1.0.0
+status: active
+name: Capstone Day 28 Policy Documents Data Contract
+description: >
+  ODCS-style quality checks executed on silver_documents before embedding and
+  indexing into Qdrant collection `docs`.
+
+checks:
+  - id: documents_non_empty
+    dataset: documents
+    name: Documents table is non-empty
+    severity: error
+    sql: "SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS violations FROM silver_documents"
+
+  - id: documents_unique_id
+    dataset: documents
+    name: Document IDs are unique
+    severity: error
+    sql: "SELECT COUNT(*) - COUNT(DISTINCT id) AS violations FROM silver_documents"
+    sample_sql: "SELECT id, COUNT(*) AS cnt FROM silver_documents GROUP BY id HAVING COUNT(*) > 1 LIMIT 20"
+
+  - id: documents_id_format
+    dataset: documents
+    name: Document ID matches DOC-<GROUP>-<NN>
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_documents WHERE id IS NULL OR NOT regexp_matches(id, '^DOC-[A-Z]+-[0-9]+$')"
+    sample_sql: "SELECT id, title FROM silver_documents WHERE id IS NULL OR NOT regexp_matches(id, '^DOC-[A-Z]+-[0-9]+$') LIMIT 20"
+
+  - id: documents_title_non_empty
+    dataset: documents
+    name: Document title is non-empty
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_documents WHERE title IS NULL OR length(trim(title)) = 0"
+    sample_sql: "SELECT id, title FROM silver_documents WHERE title IS NULL OR length(trim(title)) = 0 LIMIT 20"
+
+  - id: documents_content_non_empty
+    dataset: documents
+    name: Document content is non-empty
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_documents WHERE content IS NULL OR length(trim(content)) = 0"
+    sample_sql: "SELECT id, title FROM silver_documents WHERE content IS NULL OR length(trim(content)) = 0 LIMIT 20"
+
+  - id: documents_valid_category
+    dataset: documents
+    name: Document category in allowed set
+    severity: error
+    sql: >
+      SELECT COUNT(*) AS violations
+      FROM silver_documents
+      WHERE category IS NULL
+         OR category NOT IN ('credit', 'order', 'data', 'ops', 'privacy', 'agent', 'vendor')
+    sample_sql: >
+      SELECT id, category
+      FROM silver_documents
+      WHERE category IS NULL
+         OR category NOT IN ('credit', 'order', 'data', 'ops', 'privacy', 'agent', 'vendor')
+      LIMIT 20
+
+  - id: documents_valid_min_role
+    dataset: documents
+    name: Document min_role in (viewer, analyst, admin)
+    severity: error
+    sql: "SELECT COUNT(*) AS violations FROM silver_documents WHERE min_role IS NULL OR min_role NOT IN ('viewer', 'analyst', 'admin')"
+    sample_sql: "SELECT id, min_role FROM silver_documents WHERE min_role IS NULL OR min_role NOT IN ('viewer', 'analyst', 'admin') LIMIT 20"

@@ -1,0 +1,207 @@
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+  AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEB_SECRET}
+  AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  PIPELINE_URL: http://pipeline:8000
+  PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks: [core]
+    mem_limit: 1200m
+    healthcheck:
+      test: [CMD-SHELL, "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      start_period: 20s
+      interval: 10s
+      timeout: 5s
+      retries: 25
+
+  connect:
+    image: quay.io/debezium/connect:3.2.0.Final
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: day28-connect
+      CONFIG_STORAGE_TOPIC: _day28_connect_configs
+      OFFSET_STORAGE_TOPIC: _day28_connect_offsets
+      STATUS_STORAGE_TOPIC: _day28_connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+    depends_on:
+      kafka: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    ports: ["127.0.0.1:28115:8083"]
+    networks: [core]
+    mem_limit: 1300m
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8083/connectors]
+      start_period: 25s
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  seed-source:
+    image: vin-day28-pipeline:local
+    command: [python, /app/seed.py, --apply]
+    environment:
+      DATA_SEED: ${DATA_SEED:-28}
+      DATA_OUT_DIR: /data/generated
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: capstone
+      PGUSER: postgres
+      PGPASSWORD: ${PG_ADMIN_PASSWORD}
+    volumes:
+      - seed-data:/data/generated
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [core]
+    mem_limit: 384m
+
+  register-cdc:
+    image: quay.io/debezium/connect:3.2.0.Final
+    entrypoint: ["/bin/bash", "/debezium/register-connector.sh"]
+    environment:
+      CONNECT_URL: http://connect:8083
+      CONNECTOR_NAME: day28-postgres
+      CONFIG_TEMPLATE: /debezium/connector-capstone.json
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: capstone
+      CDC_USER: cdc
+      CDC_PASSWORD: ${CDC_PASSWORD}
+    volumes:
+      - ./infra/debezium:/debezium:ro
+    depends_on:
+      connect: {condition: service_healthy}
+      seed-source: {condition: service_completed_successfully}
+    networks: [core]
+    mem_limit: 256m
+
+  pipeline:
+    build:
+      context: .
+      dockerfile: services/pipeline/Dockerfile
+    image: vin-day28-pipeline:local
+    environment:
+      PIPELINE_TOKEN: ${PIPELINE_TOKEN}
+      DATA_SEED: ${DATA_SEED:-28}
+      DATA_OUT_DIR: /data/generated
+      DOCS_SOURCE_PATH: /data/generated/documents.json
+      LAKE_BUCKET: lake
+      LAKE_BASE_URI: s3://lake
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: day28
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: capstone
+      INGEST_DB_USER: ingest
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD}
+      LITELLM_URL: http://litellm:4000
+      LITELLM_API_KEY_FILE: /keys/embed/key
+      EMBED_MODEL: embed
+      EMBED_DIM: "384"
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY}
+      QDRANT_COLLECTION: docs
+    volumes:
+      - seed-data:/data/generated:ro
+      - embed-key:/keys/embed:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      init-buckets: {condition: service_completed_successfully}
+      qdrant: {condition: service_healthy}
+      init-llm-keys: {condition: service_completed_successfully}
+      seed-source: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:28116:8000"]
+    networks: [core, obs]
+    mem_limit: 2g
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:8000/health]
+      start_period: 15s
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  airflow-init:
+    image: apache/airflow:2.11.1-python3.11
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - 'airflow db migrate &&
+         airflow users create --username admin --password "$$AIRFLOW_UI_PASSWORD"
+           --firstname Admin --lastname Day28 --role Admin --email admin@example.test || true'
+    environment:
+      <<: *airflow-env
+      AIRFLOW_UI_PASSWORD: ${AIRFLOW_UI_PASSWORD}
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [core]
+    mem_limit: 1024m
+
+  airflow-webserver:
+    image: apache/airflow:2.11.1-python3.11
+    command: [webserver]
+    environment: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+      pipeline: {condition: service_healthy}
+    ports: ["127.0.0.1:28102:8080"]
+    networks: [core]
+    mem_limit: 1536m
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:8080/health]
+      start_period: 30s
+      interval: 15s
+      timeout: 5s
+      retries: 25
+
+  airflow-scheduler:
+    image: apache/airflow:2.11.1-python3.11
+    command: [scheduler]
+    environment: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+      pipeline: {condition: service_healthy}
+    networks: [core]
+    mem_limit: 1536m
+    healthcheck:
+      test: [CMD-SHELL, 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      start_period: 30s
+      interval: 15s
+      timeout: 5s
+      retries: 25
+
+volumes:
+  kafka-data:
+  seed-data:
