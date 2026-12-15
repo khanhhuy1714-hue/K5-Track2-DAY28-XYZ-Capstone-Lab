@@ -8,6 +8,7 @@ model_list:
     litellm_params:
       model: openai/embed
       api_base: http://vllm-embedding:8000/v1
+      api_key: local-embedding-no-auth
       timeout: 60
     model_info:
       mode: embedding

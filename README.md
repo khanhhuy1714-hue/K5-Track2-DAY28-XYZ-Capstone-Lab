@@ -18,6 +18,10 @@ make verify
 
 PowerShell chưa có Make có thể dùng `python scripts/lab.py init-env`, `python scripts/lab.py up`, `python scripts/acceptance.py` và `python scripts/lab.py verify`. `make up` tải embedding nếu thiếu, build MinIO từ tag nguồn và chờ các dịch vụ sẵn sàng. `make models`, `make status` và `make stop` có thể chạy riêng. `make stop` giữ volumes và checkpoint.
 
+Khi Docker cấp dưới 12 GiB, có thể dựng từng cụm bằng `docker compose -f compose.yaml -f data/compose.yaml -f apps/compose.yaml` với `up -d pipeline`, rồi `up -d agent-api langfuse-worker prometheus grafana`. Build trước bằng `docker compose -f compose.yaml -f data/compose.yaml -f apps/compose.yaml build minio pipeline agent-api` và chạy `make models`. `python scripts/lab.py verify --checkpoint 1` kiểm riêng cụm lõi. Dùng `--checkpoint 2-3`, `4-5`, `6` hoặc `7` khi có các dịch vụ tương ứng; chạy toàn bộ trên một máy trước khi chốt CP7.
+
+Trên CPU x86-64 có AVX2, có thể đặt `DAY28_COMPACT_EMBEDDING=1` trước `make up` hoặc `$env:DAY28_COMPACT_EMBEDDING='1'` trong PowerShell. Cấu hình này dùng Text Embeddings Inference với bản ONNX lượng tử hóa của cùng model và giữ alias `embed` 384 chiều. Pipeline lập chỉ mục lại khi đổi backend. [Text Embeddings Inference CPU](https://huggingface.co/docs/text-embeddings-inference/en/supported_models)
+
 | Cổng (`127.0.0.1`) | Dịch vụ |
 |---|---|
 | 28101, 28102 | Agent API, Airflow |

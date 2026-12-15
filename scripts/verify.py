@@ -19,6 +19,11 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+def virtual_key(name):
+    return compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "cat", "init-llm-keys",
+                   f"/keys/{name}/key", capture=True)
+
+
 def checkpoint1():
     config = env()
     check(sql("SHOW wal_level") == "logical" and sql("SELECT count(*) FROM pg_extension WHERE extname='vector'") == "1",
@@ -30,8 +35,8 @@ def checkpoint1():
     payload = {"model": "llm", "messages": [{"role": "user", "content": "Chỉ trả lời: OK"}], "max_tokens": 32}
     check(request("POST", LITELLM + "/v1/chat/completions", payload, bearer="invalid", accepted=(401,)) == 401,
           "LiteLLM chấp nhận token sai")
-    embed_key = compose("exec", "-T", "mcp-knowledge", "cat", "/run/embed/key", capture=True)
-    agent_key = compose("exec", "-T", "agent-api", "cat", "/run/agent/key", capture=True)
+    embed_key = virtual_key("embed")
+    agent_key = virtual_key("agent")
     chat = request("POST", LITELLM + "/v1/chat/completions", payload, bearer=agent_key)
     check(chat["choices"][0]["message"]["content"], "Mô hình không trả nội dung")
     embedding = request("POST", LITELLM + "/v1/embeddings",
@@ -48,12 +53,11 @@ def checkpoint1():
 
 
 def checkpoint2_3():
-    topic_list = compose("exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server",
-                         "kafka:9092", "--list", capture=True).splitlines()
     connector = request("GET", CONNECT + "/connectors/day28-postgres/status")
     check(connector["connector"]["state"] == "RUNNING" and all(task["state"] == "RUNNING" for task in connector["tasks"])
           and connector["tasks"], "Debezium chưa RUNNING")
-    topics = sorted(topic for topic in topic_list if topic.startswith("vin."))
+    connector_topics = request("GET", CONNECT + "/connectors/day28-postgres/topics")
+    topics = sorted(topic for topic in connector_topics["day28-postgres"]["topics"] if topic.startswith("vin."))
     check(len(topics) == 3, "Thiếu topic CDC")
     first = compose("exec", "-T", "pipeline", "python", "seed.py", capture=True)
     second = compose("exec", "-T", "pipeline", "python", "seed.py", capture=True)
@@ -95,6 +99,9 @@ def checkpoint2_3():
         eventually(reject)
         stopped = pipeline("/publication")["gold_version"]
         check(stopped == published["gold_version"], "Contract fail làm đổi bản công bố")
+        failed_lineage = [item for item in pipeline("/lineage/events?limit=20")["events"]
+                          if item["eventType"] == "FAIL" and item.get("airflow_run_id") == run_id]
+        check(failed_lineage, "Thiếu OpenLineage FAIL cho lần kiểm contract")
         sql(f"UPDATE crm.accounts SET credit_vnd={good}, updated_at=now() WHERE id='{account}'")
         def republished():
             item = publish_new()
@@ -109,21 +116,25 @@ def checkpoint2_3():
             return pipeline(f"/facts/{account}", accepted=(200, 404)) == 404
 
         eventually(deleted)
-        lineage = pipeline("/lineage/events?limit=30")["events"]
-        check(any(event["eventType"] == "FAIL" for event in lineage) and
-              any(event["eventType"] == "COMPLETE" for event in lineage), "Thiếu trạng thái OpenLineage")
+        lineage = [item for item in pipeline("/lineage/events?limit=30")["events"]
+                   if item.get("airflow_run_id") == run_id]
+        check(any(event["eventType"] == "COMPLETE" for event in lineage), "Thiếu OpenLineage COMPLETE")
         for name in DOC_STEPS:
             step(name, run_id)
-        token = login("viewer")
-        docs = request("POST", AGENT + "/tools/call",
-                       {"tool": "search_documents", "args": {"query": "Ai được phê duyệt hạn mức tín dụng?"}},
-                       bearer=token)["result"]["documents"]
+        vector = request("POST", LITELLM + "/v1/embeddings",
+                         {"model": "embed", "input": "Ai được phê duyệt hạn mức tín dụng?"},
+                         bearer=virtual_key("embed"))["data"][0]["embedding"]
+        result = request("POST", QDRANT + "/collections/docs/points/query", {
+            "query": vector, "filter": {"must": [{"key": "min_role", "match": {"value": "viewer"}}]},
+            "limit": 4, "with_payload": True,
+        }, headers={"api-key": env()["QDRANT_API_KEY"]})["result"]
+        docs = [point["payload"] for point in result["points"]]
         check(any(doc["category"] == "credit" for doc in docs), "Qdrant chưa tìm được chính sách tín dụng")
         record("cp3-lakehouse.json", {"gold_before": before, "gold_after_source": published["gold_version"],
                                      "bronze_replay_count": [count_before, count_after],
                                      "contract_status": 422, "gold_during_violation": stopped,
                                      "gold_after_recovery": recovered["gold_version"], "deleted_fact_status": 404,
-                                     "lineage": [item["eventType"] for item in lineage],
+                                     "lineage": [item["eventType"] for item in failed_lineage + lineage],
                                      "policy_docs": [doc["doc_id"] for doc in docs]})
     finally:
         sql(f"DELETE FROM crm.accounts WHERE id='{account}'")
@@ -201,16 +212,30 @@ def checkpoint7():
     results = states()
     machine = command("docker", "info", "--format", "{{.OSType}} {{.Architecture}} {{.NCPU}} {{.MemTotal}}", capture=True)
     running_ids = compose("ps", "-q", "--status", "running", capture=True).splitlines()
+    check(running_ids, "Không có container đang chạy để đo RAM")
     resources = command("docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}",
                         *running_ids, capture=True)
-    evidence = {"docker_os_arch_cpus_memory_bytes": machine, "running": {
+    running = {
         row["Service"]: row["Health"] or row["State"] for row in results if row["State"] == "running"
-    }, "memory": resources.splitlines(), "timestamp": datetime.now(timezone.utc).isoformat()}
+    }
+    healthy = sum(status == "healthy" for status in running.values())
+    evidence = {"docker_os_arch_cpus_memory_bytes": machine, "running": running, "long_lived_expected": 22,
+                "long_lived_healthy": healthy, "memory": resources.splitlines(),
+                "timestamp": datetime.now(timezone.utc).isoformat()}
     record("cp7-stack.json", evidence)
+    check(healthy == 22, f"Đo được {healthy}/22 service healthy trong phiên hiện tại")
 
 
-def verify():
-    for number, probe in [("CP1", checkpoint1), ("CP2/CP3", checkpoint2_3), ("CP4/CP5", checkpoint4_5),
-                          ("CP6", checkpoint6), ("CP7", checkpoint7)]:
-        print(f"Đang kiểm {number}", flush=True)
-        probe()
+def verify(selected=None):
+    probes = {"1": checkpoint1, "2-3": checkpoint2_3, "4-5": checkpoint4_5,
+              "6": checkpoint6, "7": checkpoint7}
+    failed = []
+    for number in selected or probes:
+        print(f"Đang kiểm CP{number}", flush=True)
+        try:
+            probes[number]()
+        except Exception as error:
+            failed.append(number)
+            print(f"CP{number}: {error}", flush=True)
+    if failed:
+        raise SystemExit(1)

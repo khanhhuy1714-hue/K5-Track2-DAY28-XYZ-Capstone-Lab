@@ -1,8 +1,6 @@
 """Run all ten live acceptance cases and write a timestamped run result."""
 import base64
-from datetime import datetime, timezone
 from decimal import Decimal
-from hashlib import sha256
 import itertools
 import math
 import re

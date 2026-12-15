@@ -21,6 +21,8 @@ COMPOSE = ["docker", "compose", "--progress", "plain", "-f", "compose.yaml"]
 for extra in ("data/compose.yaml", "apps/compose.yaml"):
     if Path(extra).exists():
         COMPOSE.extend(["-f", extra])
+if os.environ.get("DAY28_COMPACT_EMBEDDING") == "1":
+    COMPOSE.extend(["-f", "platform/embedding-compact.yaml"])
 EXAMPLE = Path(".env.example")
 EVIDENCE = Path("evidence")
 PIPE = "http://127.0.0.1:28116"
@@ -78,8 +80,11 @@ def init_env():
 
 def fetch_models():
     root = Path("models/embedding")
-    for name in MODEL_FILES:
-        destination = root / name
+    files = {name: name for name in MODEL_FILES}
+    if os.environ.get("DAY28_COMPACT_EMBEDDING") == "1":
+        files["onnx/model.onnx"] = "onnx/model_quint8_avx2.onnx"
+    for local_name, name in files.items():
+        destination = root / local_name
         if destination.is_file() and destination.stat().st_size:
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +132,7 @@ def eventually(function, seconds=180, interval=4):
         try:
             if result := function():
                 return result
-        except (RuntimeError, URLError, TimeoutError) as error:
+        except (RuntimeError, OSError) as error:
             error_type = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         time.sleep(interval)
     raise RuntimeError(f"Quá thời gian chờ ({error_type})")
@@ -170,6 +175,8 @@ def bootstrap_data():
 
 def states():
     raw = compose("ps", "--all", "--format", "json", capture=True)
+    if raw.startswith("["):
+        return json.loads(raw)
     return [json.loads(line) for line in raw.splitlines() if line]
 
 
@@ -203,7 +210,14 @@ def up():
             command("docker", "image", "inspect", "python:3.12-slim", capture=True)
         except subprocess.CalledProcessError:
             command("docker", "pull", "python:3.12-slim")
-    compose("up", "-d", "--build")
+    targets = ["minio"]
+    if Path("data/compose.yaml").exists():
+        targets.append("pipeline")
+    if Path("apps/compose.yaml").exists():
+        targets.append("agent-api")
+    for target in targets:
+        compose("build", target)
+    compose("up", "-d", "--no-build")
     wait_services()
     if Path("data/compose.yaml").exists():
         bootstrap_data()
@@ -213,10 +227,12 @@ def up():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("task", choices=("init-env", "models", "up", "verify", "stop", "status"))
-    task = parser.parse_args().task
+    parser.add_argument("--checkpoint", action="append", choices=("1", "2-3", "4-5", "6", "7"))
+    args = parser.parse_args()
+    task = args.task
     if task == "verify":
         from verify import verify
-        verify()
+        verify(args.checkpoint)
     elif task in ("stop", "status"):
         compose("stop" if task == "stop" else "ps")
     else:

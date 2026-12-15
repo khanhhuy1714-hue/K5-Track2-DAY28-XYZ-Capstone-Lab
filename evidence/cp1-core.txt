@@ -1,0 +1,15 @@
+{
+  "observed_at_utc": "2026-12-15T09:23:38.115331+00:00",
+  "postgres": "logical",
+  "pgvector": true,
+  "qdrant_unauthorized_status": 401,
+  "litellm_chat": "ok",
+  "model": "gemini/gemini-3.5-flash-lite",
+  "embedding_dimensions": 384,
+  "litellm_metrics": true,
+  "buckets": [
+    "lake",
+    "artifacts",
+    "langfuse"
+  ]
+}

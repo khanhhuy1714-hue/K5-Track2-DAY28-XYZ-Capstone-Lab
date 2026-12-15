@@ -48,7 +48,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(litellm_spend_metric) or vector(0)",
+          "expr": "sum(litellm_spend_metric_total) or vector(0)",
           "legendFormat": "USD"
         }
       ]
@@ -158,12 +158,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(litellm_input_tokens_metric) or vector(0)",
+          "expr": "sum(litellm_input_tokens_metric_total) or vector(0)",
           "legendFormat": "Đầu vào"
         },
         {
           "refId": "B",
-          "expr": "sum(litellm_output_tokens_metric) or vector(0)",
+          "expr": "sum(litellm_output_tokens_metric_total) or vector(0)",
           "legendFormat": "Đầu ra"
         }
       ]
@@ -185,7 +185,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(tool) (day28_agent_tool_calls_total) or vector(0)",
+          "expr": "sum by(tool) (day28_agent_tool_calls_total) or on() vector(0)",
           "legendFormat": "{{tool}}"
         }
       ]
@@ -207,7 +207,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(tool,role) (day28_agent_tool_denied_total) or vector(0)",
+          "expr": "sum by(tool,role) (day28_agent_tool_denied_total) or on() vector(0)",
           "legendFormat": "{{tool}} {{role}}"
         }
       ]
@@ -251,7 +251,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(outcome) (day28_sandbox_runs_total) or vector(0)",
+          "expr": "sum by(outcome) (day28_sandbox_runs_total) or on() vector(0)",
           "legendFormat": "{{outcome}}"
         }
       ]
@@ -273,7 +273,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(outcome) (day28_a2a_tasks_total) or vector(0)",
+          "expr": "sum by(outcome) (day28_a2a_tasks_total) or on() vector(0)",
           "legendFormat": "{{outcome}}"
         }
       ]
@@ -317,7 +317,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by(step,outcome) (day28_pipeline_steps_total) or vector(0)",
+          "expr": "sum by(step,outcome) (day28_pipeline_steps_total) or on() vector(0)",
           "legendFormat": "{{step}} {{outcome}}"
         }
       ]
