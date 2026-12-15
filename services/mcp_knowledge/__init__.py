@@ -1,0 +1,1 @@
+"""MCP Knowledge server package."""
