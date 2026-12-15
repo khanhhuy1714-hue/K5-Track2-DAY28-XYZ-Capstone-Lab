@@ -1,0 +1,34 @@
+groups:
+  - name: day28-recording
+    rules:
+      - record: day28:agent:volume_1h
+        expr: sum(increase(day28_agent_chats_total[1h])) or vector(0)
+      - record: day28:agent:availability_1h
+        expr: (sum(increase(day28_agent_chats_total{outcome=~"done|approval_required"}[1h])) or vector(0)) / clamp_min(day28:agent:volume_1h, 1)
+      - record: day28:agent:p95_5m
+        expr: histogram_quantile(0.95, sum by(le) (rate(day28_agent_chat_seconds_bucket[5m])))
+  - name: day28-alerts
+    rules:
+      - alert: AgentAvailabilityLow
+        expr: day28:agent:availability_1h < 0.99 and day28:agent:volume_1h >= 10
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "Tỷ lệ chat thành công thấp hơn 99%"}
+      - alert: AgentSlow
+        expr: day28:agent:p95_5m > 20 and sum(increase(day28_agent_chat_seconds_count[5m])) >= 5
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "P95 của agent vượt 20 giây"}
+      - alert: PipelineStalled
+        expr: (sum(increase(day28_pipeline_steps_total{step="bronze",outcome="ok"}[15m])) or vector(0)) == 0 and on() (time() - process_start_time_seconds{job="prometheus"} > 900)
+        labels: {severity: warning}
+        annotations: {summary: "Pipeline thiếu nhịp Bronze"}
+      - alert: PipelineErrors
+        expr: sum by(step) (increase(day28_pipeline_steps_total{outcome=~"error|failed"}[10m])) > 0
+        labels: {severity: warning}
+        annotations: {summary: "Có lỗi ở bước pipeline trong 10 phút gần nhất"}
+      - alert: ScrapeDown
+        expr: up == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations: {summary: "Prometheus không scrape được {{ $labels.job }}"}
