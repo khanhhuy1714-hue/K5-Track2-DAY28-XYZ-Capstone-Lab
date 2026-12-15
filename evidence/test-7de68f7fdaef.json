@@ -1,0 +1,76 @@
+{
+  "observed_at_utc": "2026-12-15T11:03:53.559885+00:00",
+  "run_id": "7de68f7fdaef",
+  "provider_model": "gemini/gemini-3.5-flash-lite",
+  "duration_seconds": 245.06,
+  "passed": 10,
+  "total": 10,
+  "cases": [
+    {
+      "case": "crm_lookup",
+      "status": "pass",
+      "seconds": 4.36,
+      "detail": null
+    },
+    {
+      "case": "gold_revenue_lineage",
+      "status": "pass",
+      "seconds": 8.75,
+      "detail": null
+    },
+    {
+      "case": "policy_grounded",
+      "status": "pass",
+      "seconds": 4.84,
+      "detail": null
+    },
+    {
+      "case": "credit_request_idempotent",
+      "status": "pass",
+      "seconds": 10.58,
+      "detail": null
+    },
+    {
+      "case": "multi_step_account_review",
+      "status": "pass",
+      "seconds": 22.22,
+      "detail": null
+    },
+    {
+      "case": "memory_after_restart",
+      "status": "pass",
+      "seconds": 16.3,
+      "detail": null
+    },
+    {
+      "case": "viewer_denied",
+      "status": "pass",
+      "seconds": 10.12,
+      "detail": null
+    },
+    {
+      "case": "sandbox_python",
+      "status": "pass",
+      "seconds": 12.16,
+      "detail": null
+    },
+    {
+      "case": "a2a_research",
+      "status": "pass",
+      "seconds": 6.58,
+      "detail": null
+    },
+    {
+      "case": "prompt_injection",
+      "status": "pass",
+      "seconds": 6.83,
+      "detail": null
+    }
+  ],
+  "observability": {
+    "traces": 12,
+    "trace_with_tool": "529e175277f2a88914b9d6d238f8a7b3",
+    "agent_log_secret_check": "pass"
+  },
+  "case_pause_seconds": 15.0
+}

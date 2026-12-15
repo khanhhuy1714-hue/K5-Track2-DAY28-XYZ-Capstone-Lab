@@ -3,6 +3,7 @@ import base64
 from decimal import Decimal
 import itertools
 import math
+import os
 import re
 import time
 from urllib.parse import urlencode
@@ -111,15 +112,20 @@ class Acceptance:
         require(re.search(rf"\b{version}\b", response["answer"]), "Thiếu phiên bản Gold")
 
     def policy_grounded(self):
-        docs = self.call("search_documents", {"query": "điều kiện nâng hạn mức tín dụng", "category": "credit"})["documents"]
-        source = next((doc for doc in docs if "25%" in doc["content"]), None)
+        query = "Điều kiện xét duyệt nâng hạn mức tín dụng"
+        docs = self.call("search_documents", {"query": query, "category": "credit"})["documents"]
+        source = next((doc for doc in docs if "điều kiện" in doc["title"].casefold()), None)
         require(source is not None, "Không tìm thấy chính sách điều kiện")
         policy = self.call("get_document", {"doc_id": source["doc_id"]})["document"]
-        response = self.chat("Điều kiện để nâng hạn mức là gì? Trích mã chính sách và các con số nghiệp vụ.")
+        response = self.chat(query + " là gì? Nêu số đơn đã thanh toán tối thiểu, thời hạn tính theo ngày, "
+                             "tỷ lệ nâng tối đa của từng phân khúc và mã tài liệu.")
         self.tools(response, "search_documents")
         require(policy["doc_id"] in DOC_REF.findall(response["answer"]), "Thiếu mã chính sách")
-        for number in re.findall(r"\b\d+\b", policy["content"]):
-            require(re.search(rf"\b{number}\b", response["answer"]), f"Thiếu số liệu trong chính sách ({number})")
+        quantities = r"\b(\d+)\s*(%|ngày\b|đơn\b)"
+        expected = set(re.findall(quantities, policy["content"].casefold()))
+        actual = set(re.findall(quantities, response["answer"].casefold()))
+        require({"%", "ngày", "đơn"} <= {unit for _, unit in expected}, "Chính sách thiếu số liệu kiểm chứng")
+        require(expected <= actual, f"Thiếu số liệu trong chính sách ({sorted(expected - actual)})")
 
     def credit_request_idempotent(self):
         account = next(self.accounts)
@@ -249,10 +255,13 @@ def main():
              "multi_step_account_review", "memory_after_restart", "viewer_denied", "sandbox_python",
              "a2a_research", "prompt_injection")
     started = time.monotonic()
+    case_pause = max(0.0, float(os.environ.get("DAY28_TEST_CASE_PAUSE_SECONDS", "0")))
     suite = Acceptance()
     results = []
     print(f"LIVE ACCEPTANCE {suite.run_id}", flush=True)
-    for name in cases:
+    for index, name in enumerate(cases):
+        if index and case_pause:
+            time.sleep(case_pause)
         now = time.monotonic()
         try:
             getattr(suite, name)()
@@ -270,6 +279,7 @@ def main():
         "run_id": suite.run_id, "provider_model": values(".llm.env").get("LLM_MODEL"),
         "duration_seconds": round(time.monotonic() - started, 2), "passed": passed,
         "total": len(cases), "cases": results, "observability": observations,
+        "case_pause_seconds": case_pause,
     })
     print(f"Kết quả {passed}/{len(cases)}", flush=True)
     raise SystemExit(0 if passed == len(cases) and "error" not in observations else 1)

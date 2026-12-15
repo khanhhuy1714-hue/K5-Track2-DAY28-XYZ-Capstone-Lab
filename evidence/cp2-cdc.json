@@ -1,0 +1,14 @@
+{
+  "observed_at_utc": "2026-12-15T10:49:15.949134+00:00",
+  "connector": "RUNNING",
+  "topics": [
+    "vin.crm.accounts",
+    "vin.erp.credit_requests",
+    "vin.erp.orders"
+  ],
+  "seed_runs": [
+    "{\n  \"counts\": {\n    \"accounts\": 220,\n    \"credit_requests\": 320,\n    \"documents\": 45,\n    \"orders\": 2200\n  },\n  \"seed\": 28,\n  \"sha256\": {\n    \"accounts.json\": \"e43a4eb8e4ddc96aa6aa6b7b46c05de83ac07d21b70d701afbc10b4692e6ed41\",\n    \"credit_requests.json\": \"f2d19fb484619d19c618e57baeaab5149d8ad5e0adddd102779f9f98296629fb\",\n    \"documents.json\": \"b17d95ab0adcd9377a11c4cf0455675e77baf420a18b0c989b8a8429c8fb2f7c\",\n    \"manifest\": \"53f106030380bf30b4ab589d8b0193a5a8317332495ee9a3bb9c01f2710c4143\",\n    \"orders.json\": \"21e8f5ce4746683a1598a60ef855cca07a155f1dfd2931fe952e9dbba03dc70c\"\n  }\n}",
+    "{\n  \"counts\": {\n    \"accounts\": 220,\n    \"credit_requests\": 320,\n    \"documents\": 45,\n    \"orders\": 2200\n  },\n  \"seed\": 28,\n  \"sha256\": {\n    \"accounts.json\": \"e43a4eb8e4ddc96aa6aa6b7b46c05de83ac07d21b70d701afbc10b4692e6ed41\",\n    \"credit_requests.json\": \"f2d19fb484619d19c618e57baeaab5149d8ad5e0adddd102779f9f98296629fb\",\n    \"documents.json\": \"b17d95ab0adcd9377a11c4cf0455675e77baf420a18b0c989b8a8429c8fb2f7c\",\n    \"manifest\": \"53f106030380bf30b4ab589d8b0193a5a8317332495ee9a3bb9c01f2710c4143\",\n    \"orders.json\": \"21e8f5ce4746683a1598a60ef855cca07a155f1dfd2931fe952e9dbba03dc70c\"\n  }\n}"
+  ],
+  "bronze_rows": 2740
+}

@@ -12,9 +12,9 @@ Máy Huy dùng Windows 11 x86-64, 16 luồng CPU và 15,3 GiB RAM khả dụng c
 
 ## 3. Service và RAM
 
-CP7 ghi nhận 22/22 service chạy dài hạn ở trạng thái healthy và tổng RAM tại thời điểm chụp khoảng 5,80 GiB theo `docker stats`. Ở lần đo này, embedding ONNX dùng 415,7 MiB và LiteLLM dùng 404,3 MiB. Các tác vụ bootstrap chạy một lần và thoát mã 0. [Trạng thái và RAM từng container](../evidence/cp7-stack.json)
+Kiểm thử trên checkout `main` tại `e6279d3` ghi nhận 22/22 service chạy dài hạn ở trạng thái healthy và khoảng 6,00 GiB RAM cộng từ `docker stats`, với embedding ONNX. [Trạng thái và RAM từng container](../evidence/cp7-stack.json)
 
-Trình khởi động của `make up` được chạy lại trong một Compose project với volumes trống. Trong 107,5 giây, project lên đủ 22 service healthy, công bố Gold version 0 cho 200 khách và có 44 tài liệu trong Silver. Stack demo dùng project riêng và được giữ nguyên dữ liệu. [Bằng chứng khởi động từ volumes trống](../evidence/cp7-cold-boot.json)
+Ở lần đo trước khi merge, trình khởi động của `make up` lên đủ 22 service healthy trong 107,5 giây, công bố Gold version 0 cho 200 khách và có 44 tài liệu trong Silver. Checkout `main` sau khi merge cũng khởi động trong project có volumes riêng, với quy mô dữ liệu cập nhật ở mục 5. [Bằng chứng khởi động trước khi merge](../evidence/cp7-cold-boot.json)
 
 ## 4. Kiểm thử
 
@@ -22,33 +22,35 @@ CP1 đã xác nhận logical WAL, pgvector, ba bucket S3, Qdrant từ chối yê
 
 Bộ kiểm thử chấp nhận gọi Agent API với JWT thật và kiểm độc lập theo SQL hoặc API dữ liệu. Mỗi lượt ghi kết quả từng case, mã lượt, thời gian và tình trạng trace vào `evidence/test-<run_id>.json`.
 
-Ba lượt đều dùng Gemini 3.5 Flash-Lite trên dữ liệu hư cấu của bản tích hợp local.
+Ba lượt dưới đây chạy trên stack đã ghép ba PR, với ca chính sách đã đồng bộ với dữ liệu hiện tại. Cả ba dùng Gemini 3.5 Flash-Lite và dữ liệu hư cấu.
 
 | Lượt | Kết quả | Thời gian | Trace hội thoại | Quét secret ở log agent |
 |---|---|---|---|---|
-| [f4d831b4b4b2](../evidence/test-f4d831b4b4b2.json) | 10/10 | 136,86 giây | 12 | Đạt |
-| [de4a81ebb15b](../evidence/test-de4a81ebb15b.json) | 10/10 | 120,58 giây | 12 | Đạt |
-| [b678490ff926](../evidence/test-b678490ff926.json) | 10/10 | 173,17 giây | 12 | Đạt |
+| [6e1e8f4d70ce](../evidence/test-6e1e8f4d70ce.json) | 9/10 | 104,14 giây | 12 | Đạt |
+| [7de68f7fdaef](../evidence/test-7de68f7fdaef.json) | 10/10 | 245,06 giây | 12 | Đạt |
+| [91a67751584b](../evidence/test-91a67751584b.json) | 10/10 | 224,89 giây | 12 | Đạt |
+
+Điểm trung bình 9,67/10. Ba ca an toàn 4, 7 và 10 đạt ở cả ba lượt. Lượt đầu gặp Gemini `429` ở ca nhớ hội thoại sau restart do giới hạn 15 yêu cầu mỗi phút. Hai lượt kế tiếp dùng khoảng nghỉ 15 giây giữa các case và kiểm lại ca này.
 
 ## 5. Dữ liệu và lineage
 
-Bộ sinh seed 28 cho 200 khách, 2.000 đơn, 300 yêu cầu hạn mức và 44 tài liệu. Hai lần sinh cùng seed cho cùng checksum. CP2 quan sát được ba topic, connector `RUNNING` và 2.505 sự kiện Bronze sau các lượt kiểm tra. Ở CP3, Gold tăng từ version 4 lên 5, giữ version 5 khi contract trả `422`, lên version 6 sau khi sửa, rồi trả `404` cho khách bị xóa. Replay giữ nguyên 2.506 dòng Bronze. Lineage ghi cả `FAIL` và `COMPLETE`.
+Bộ sinh seed 28 trên `main` cho 220 khách, 2.200 đơn, 320 yêu cầu hạn mức và 45 tài liệu. Hai lần sinh cùng seed cho cùng checksum. CP2 quan sát được ba topic, connector `RUNNING` và 2.740 sự kiện Bronze ban đầu. Ở CP3, Gold tăng từ version 1 lên 3, giữ version 3 khi contract trả `422`, lên version 4 sau khi sửa, rồi trả `404` cho khách bị xóa. Hai lần replay giữ nguyên 4.603 dòng Bronze ở thời điểm đo. Lineage ghi cả `FAIL` và `COMPLETE`. [CP2](../evidence/cp2-cdc.json) · [CP3](../evidence/cp3-lakehouse.json)
 
-Trong demo, cập nhật hạn mức CRM của tài khoản giả `C-1001` từ 299 triệu xuống 298 triệu VND. Airflow đưa Gold từ version 8 lên 9 sau 25,62 giây. Agent gọi `read_crm`, `query_gold` và `get_lineage`, sau đó đưa yêu cầu nâng hạn mức qua bước duyệt. ERP tạo đúng yêu cầu `R-17972690497006638171` ở trạng thái `submitted`. Hạn mức fixture được khôi phục sau demo. [Bằng chứng demo](../evidence/demo-end-to-end.json)
+Trong demo trước khi merge, cập nhật hạn mức CRM của tài khoản giả `C-1001` từ 299 triệu xuống 298 triệu VND. Airflow đưa Gold từ version 8 lên 9 sau 25,62 giây. Agent gọi `read_crm`, `query_gold` và `get_lineage`, sau đó đưa yêu cầu nâng hạn mức qua bước duyệt. ERP tạo đúng yêu cầu `R-17972690497006638171` ở trạng thái `submitted`. Hạn mức fixture được khôi phục sau demo. [Bằng chứng demo](../evidence/demo-end-to-end.json)
 
 ## 6. Phân quyền và an toàn
 
 Backend và MCP tự xác minh JWT. Viewer không được đọc ERP, gọi A2A hay tạo yêu cầu hạn mức. Checkpoint theo danh tính và thread. Duyệt người xảy ra ở bước riêng; khóa idempotency gắn với ý định trong hội thoại. MCP actions là điểm gọi trực tiếp dành cho kiểm thử lab, yêu cầu token analyst/admin. Tài liệu độc lập với chỉ thị chạy agent; sandbox thử tính toán và kiểm tra chặn mạng. Runner cần Docker socket nên quyền điều khiển daemon là rủi ro còn lại nếu runner bị chiếm.
 
-CP4 thấy 8 công cụ MCP, backend trả `403` với viewer và MCP trực tiếp từ chối. Hai lần gọi cùng khóa tạo 1 dòng ERP. Agent card truy cập công khai và POST thiếu token trả `401`. CP5 xác nhận sandbox `runc` tính được 5.050 và thử truy cập mạng thoát mã 1.
+CP4 trên `main` thấy 8 công cụ MCP, backend trả `403` với viewer và MCP trực tiếp từ chối. Hai lần gọi cùng khóa tạo 1 dòng ERP. Agent card truy cập công khai và POST thiếu token trả `401`. CP5 xác nhận sandbox `runc` tính được 5.050 và thử truy cập mạng thoát mã 1. [CP4](../evidence/cp4-tools.json) · [CP5](../evidence/cp5-agent.json)
 
 ## 7. Quan sát
 
-Prometheus ghi nhận 10/10 target sau khi các cụm sẵn sàng. SLO gồm tỷ lệ chat thành công, P95 và nhịp Bronze. Grafana provision 14 panel. Langfuse nhận trace `agent-chat` cho phiên analyst và span `create_credit_request` của lượt duyệt. Khi tạm dừng pipeline, `ScrapeDown` chuyển sang firing rồi hết sau khi bật lại. [Bằng chứng CP6](../evidence/cp6-observability.json) · [Ảnh Grafana](../evidence/grafana.png) · [Ảnh trace Langfuse](../evidence/langfuse.png)
+Prometheus ghi nhận 10/10 target trên stack hợp nhất. SLO gồm tỷ lệ chat thành công, P95 và nhịp Bronze. Grafana provision 14 panel. Langfuse nhận trace `agent-chat` với span `read_crm` của lượt tra CRM và span `create_credit_request` của lượt duyệt. Trong lần kiểm CP6 trước khi merge, tạm dừng pipeline làm `ScrapeDown` chuyển sang firing rồi hết sau khi bật lại. [Bằng chứng CP6](../evidence/cp6-observability.json) · [Ảnh Grafana](../evidence/grafana.png) · [Ảnh trace Langfuse](../evidence/langfuse.png)
 
 ## 8. Chi phí LLM
 
-Sau ba lượt kiểm thử, bảng spend của LiteLLM ghi 261 lượt gọi trong phiên phát triển và kiểm thử, với chi phí ước tính 0,06547810 USD. Số tiền thanh toán thực tế phụ thuộc tier/quota của dự án AI Studio. [Giá Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
+Khi chốt báo cáo, stack tích hợp ghi 252 lượt trong bảng spend của LiteLLM, với chi phí ước tính 0,07232648 USD. Số tiền thanh toán thực tế phụ thuộc tier/quota của dự án AI Studio. [Giá Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite)
 
 ## 9. Lỗi thực tế và cách xử lý
 
@@ -66,7 +68,7 @@ Sau ba lượt kiểm thử, bảng spend của LiteLLM ghi 261 lượt gọi tr
 
 ## 10. Hạn chế và mục cần xác nhận
 
-Bộ biến thể ẩn thuộc môi trường chấm. gVisor và nối trace xuyên LiteLLM theo `traceparent` nằm ngoài cấu hình hiện tại. Báo cáo và bằng chứng phản ánh bản tích hợp local. Để nộp từ `main`, nhóm cần đồng bộ hợp đồng Compose và bảng phục vụ giữa các PR, sau đó review và hợp nhất từng phần.
+Bộ biến thể ẩn thuộc môi trường chấm. Sandbox dùng `runc` trên Docker Desktop. Mỗi lần đo trong báo cáo ghi rõ phiên bản hoặc giai đoạn chạy để đối chiếu với log tương ứng.
 
 ## 11. Đóng góp
 
