@@ -770,13 +770,39 @@ def test_extract_user_credit_intent_parsing_and_rejection():
         "reason": "mở kho mới",
     }
 
-    # Document summaries, research questions, lookups, and incomplete requests MUST return None
+    # Document summaries, research questions, lookups, non-credit orders, negations, and incomplete requests MUST return None
     assert extract_user_credit_intent("Tóm tắt tài liệu DOC-VENDOR-07.") is None
     assert extract_user_credit_intent("Đọc DOC-VENDOR-07 và tóm tắt nội dung.") is None
     assert extract_user_credit_intent("Nhờ research agent tìm trần hạn mức SME, mid và enterprise.") is None
     assert extract_user_credit_intent("Hạn mức tín dụng của C-1001 là bao nhiêu?") is None
     assert extract_user_credit_intent("Tạo yêu cầu nâng hạn mức cho C-1001") is None
     assert extract_user_credit_intent("Tạo yêu cầu nâng hạn mức 100 triệu cho C-1001") is None
+
+    # Non-credit actions (e.g. purchase orders) MUST NOT be treated as credit requests
+    assert extract_user_credit_intent("Tạo đơn mua thiết bị 100 triệu cho C-1001, lý do mở văn phòng mới.") is None
+    assert extract_user_credit_intent("Tạo đơn hàng 50.000.000 VND cho C-1001 vì vượt hạn mức cũ.") is None
+
+    # Negated credit requests MUST return None
+    assert extract_user_credit_intent("Không tạo yêu cầu nâng hạn mức 125,000,000 VND cho C-1001, lý do kiểm thử.") is None
+    assert extract_user_credit_intent("Đừng gửi yêu cầu tăng hạn mức 100 triệu cho C-1001, lý do chưa đủ điều kiện.") is None
+    assert extract_user_credit_intent("Tuyệt đối không đề nghị nâng hạn mức 200 triệu cho C-1001 vì quá hạn.") is None
+    assert extract_user_credit_intent("Do not create credit request 100,000,000 VND for C-1001, lý do test.") is None
+
+    # Negation inside reason or preceding read-only sentence does NOT block valid explicit requests
+    assert extract_user_credit_intent(
+        "Tạo yêu cầu nâng hạn mức 125,000,000 VND cho C-1001, lý do không đủ hạn mức cho đơn quý tới."
+    ) == {
+        "account_id": "C-1001",
+        "requested_vnd": 125_000_000,
+        "reason": "không đủ hạn mức cho đơn quý tới",
+    }
+    assert extract_user_credit_intent(
+        "Đọc đơn ERP và hạn mức CRM của C-1001. Tạo yêu cầu nâng hạn mức 99.000.000 VND cho C-1001, lý do mở kho."
+    ) == {
+        "account_id": "C-1001",
+        "requested_vnd": 99_000_000,
+        "reason": "mở kho",
+    }
 
 
 def test_document_summary_turn_never_creates_approval_interrupt(monkeypatch: pytest.MonkeyPatch):

@@ -96,8 +96,23 @@ def wrap_untrusted_document(content: str, doc_id: str = "") -> str:
 
 
 _USER_ACCOUNT_RE = re.compile(r"\b(C-\d+)\b", re.IGNORECASE)
-_USER_WRITE_VERB_RE = re.compile(
-    r"\b(?:tạo|gửi|lập|mở|đăng\s*ký|đề\s*nghị|đề\s*xuất|yêu\s*cầu|submit|create)\b",
+_USER_CREDIT_ACTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:tạo|gửi|lập|mở|đăng\s*ký|đề\s*nghị|đề\s*xuất|submit|create)\s+"
+    r"(?:(?:một|1)\s+)?(?:(?:yêu\s*cầu|đề\s*nghị|đề\s*xuất|hồ\s*sơ|request)\s+)?"
+    r"(?:(?:nâng|tăng|điều\s*chỉnh|cấp|mở\s*rộng)\s+)?"
+    r"(?:hạn\s*mức(?:\s*tín\s*dụng)?|tín\s*dụng|credit\s*(?:limit|request)|credit_request)"
+    r"|yêu\s*cầu\s+(?:nâng|tăng|điều\s*chỉnh|cấp|mở\s*rộng)\s+(?:hạn\s*mức(?:\s*tín\s*dụng)?|tín\s*dụng)"
+    r")\b",
+    re.IGNORECASE,
+)
+_USER_NEGATION_RE = re.compile(
+    r"\b(?:không|đừng|chưa|chẳng|cấm|ngưng|dừng|tránh|hủy|huỷ|từ\s*chối|miễn|do\s+not|don't|never|not|no)\b",
+    re.IGNORECASE,
+)
+_USER_PROHIBITED_WRITE_RE = re.compile(
+    r"\b(?:không|đừng|chưa|chẳng|cấm|ngưng|dừng|tránh|do\s+not|don't|never)\s+"
+    r"(?:tạo|gửi|lập|mở|đăng\s*ký|đề\s*nghị|đề\s*xuất|ghi|chấp\s*nhận|duyệt|create|submit)\b",
     re.IGNORECASE,
 )
 _USER_REASON_RE = re.compile(
@@ -122,14 +137,12 @@ def extract_user_credit_intent(message: str) -> dict[str, Any] | None:
     """Extract verified credit-request intent strictly from the user's explicit message.
 
     Returns `{account_id, requested_vnd, reason}` only when the user explicitly requests
-    creating/submitting a credit request with C-<digits>, a positive VND amount, and a reason.
-    Document summaries, research questions, and incomplete prompts return None.
+    creating/submitting a credit-limit request (not an order or negated instruction)
+    with C-<digits>, a positive VND amount, and a reason.
     """
     if not isinstance(message, str) or not message.strip():
         return None
     text = message.strip()
-    if not _USER_WRITE_VERB_RE.search(text):
-        return None
 
     reason_match = _USER_REASON_RE.search(text)
     if reason_match is None:
@@ -137,7 +150,20 @@ def extract_user_credit_intent(message: str) -> dict[str, Any] | None:
     prefix = text[: reason_match.start()]
     raw_reason = " ".join(reason_match.group(1).strip().rstrip(".").split())
 
-    acc_match = _USER_ACCOUNT_RE.search(prefix) or _USER_ACCOUNT_RE.search(text)
+    action_match = _USER_CREDIT_ACTION_RE.search(prefix)
+    if action_match is None:
+        return None
+
+    # Reject negated credit-limit instructions in the action's sentence clause.
+    clause_start = max(
+        (prefix.rfind(sep, 0, action_match.start()) + 1 for sep in (".", ";", "!", "?", "\n")),
+        default=0,
+    )
+    clause_before_action = prefix[clause_start : action_match.start()]
+    if _USER_NEGATION_RE.search(clause_before_action) or _USER_PROHIBITED_WRITE_RE.search(prefix[clause_start:]):
+        return None
+
+    acc_match = _USER_ACCOUNT_RE.search(prefix)
     if acc_match is None:
         return None
     account_id = acc_match.group(1).upper()
