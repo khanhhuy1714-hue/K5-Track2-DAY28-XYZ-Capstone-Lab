@@ -1,0 +1,11 @@
+{
+  "observed_at_utc": "2026-12-15T10:50:02.660163+00:00",
+  "probe": {
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "runtime": "runc"
+  },
+  "sandbox_calculation": 5050,
+  "network_exit": 1,
+  "runtime": "runc",
+  "full_chat_suite": "make test"
+}

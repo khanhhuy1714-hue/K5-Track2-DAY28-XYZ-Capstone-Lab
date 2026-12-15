@@ -1,0 +1,19 @@
+{
+  "observed_at_utc": "2026-12-15T10:49:55.211982+00:00",
+  "tools": [
+    "create_credit_request",
+    "describe_dataset",
+    "get_document",
+    "get_lineage",
+    "query_gold",
+    "read_crm",
+    "read_erp",
+    "search_documents"
+  ],
+  "backend_viewer_status": 403,
+  "direct_mcp_viewer": "denied",
+  "action_rows": 1,
+  "replay": true,
+  "a2a_card": "vin-day28-research-agent",
+  "a2a_unauthorized_status": 401
+}

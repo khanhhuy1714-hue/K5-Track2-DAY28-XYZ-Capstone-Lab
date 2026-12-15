@@ -1,0 +1,52 @@
+{
+  "observed_at_utc": "2026-12-15T10:49:48.881519+00:00",
+  "gold_before": 1,
+  "gold_after_source": 3,
+  "bronze_replay_count": [
+    4603,
+    4603
+  ],
+  "contract_status": 422,
+  "gold_during_violation": 3,
+  "gold_after_recovery": 4,
+  "deleted_fact_status": 404,
+  "lineage": [
+    "FAIL",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "FAIL",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START",
+    "COMPLETE",
+    "START"
+  ],
+  "policy_docs": [
+    "DOC-CREDIT-03",
+    "DOC-CREDIT-01",
+    "DOC-CREDIT-02",
+    "DOC-VENDOR-01"
+  ]
+}
